@@ -1,0 +1,21 @@
+# Secrets & local environment
+.env
+.env.local
+
+# Internal planning & agent workspace files (not for GitHub / reviewers)
+PLAN_ARHITECTURAL_IMPLEMENTARE_PE_VALURI.md
+.claude/
+*.log
+
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+catboost_info/
+
+# Large auto-downloaded raw data & intermediate feature stores
+data/raw/
+data/processed/*.parquet
+data/processed/*.pkl

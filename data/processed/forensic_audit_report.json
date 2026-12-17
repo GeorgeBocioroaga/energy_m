@@ -1,0 +1,161 @@
+{
+  "raw_rows": 61369,
+  "raw_columns": 76,
+  "D2_boundary_rows_dropped": 1,
+  "D2_dropped_timestamps_utc": [
+    "2025-12-31 23:00:00+00:00"
+  ],
+  "rows_after_D2": 61368,
+  "first_local": "2019-01-01 00:00:00+01:00",
+  "last_local": "2025-12-31 23:00:00+01:00",
+  "weather_nulls_before": {
+    "weather_temperature_2m_degc": 1,
+    "weather_relative_humidity_2m_pct": 1,
+    "weather_wind_speed_10m_kmh": 1,
+    "weather_wind_speed_100m_kmh": 1,
+    "weather_shortwave_radiation_wm2": 1,
+    "weather_direct_normal_irradiance_wm2": 1,
+    "weather_precipitation_mm": 1
+  },
+  "weather_nulls_after": 0,
+  "D3_ntc_nulls": {
+    "ntc_dk_1_export_mw": 0,
+    "ntc_dk_1_import_mw": 0,
+    "ntc_dk_2_export_mw": 16101,
+    "ntc_dk_2_import_mw": 16101,
+    "ntc_nl_export_mw": 14135,
+    "ntc_nl_import_mw": 14135
+  },
+  "D3_ntc_null_pct": {
+    "ntc_dk_1_export_mw": 0.0,
+    "ntc_dk_1_import_mw": 0.0,
+    "ntc_dk_2_export_mw": 26.24,
+    "ntc_dk_2_import_mw": 26.24,
+    "ntc_nl_export_mw": 23.03,
+    "ntc_nl_import_mw": 23.03
+  },
+  "D3_rows_dropped": 0,
+  "D4_commodity_nulls_before": {
+    "carbon_price_usd": 500,
+    "gas_price_usd": 476
+  },
+  "D4_warmup_backfilled_hours": {
+    "carbon_price_usd": 25,
+    "gas_price_usd": 30
+  },
+  "D4_commodity_nulls_after": 0,
+  "isolated_strict_nulls_ffilled": {
+    "gen_hydro_water_reservoir_mw": 1,
+    "flow_fr_export_mw": 1,
+    "flow_fr_import_mw": 1,
+    "flow_fr_net_import_mw": 1
+  },
+  "D5_load_forecast_nulls": 42,
+  "D5_load_forecast_nulls_after": 0,
+  "target_nulls": {
+    "load_actual_mw": 0,
+    "price_eur_mwh": 0
+  },
+  "D6_nuclear_phaseout": {
+    "phaseout_utc": "2023-04-15 21:00:00+00:00",
+    "last_hour_nuclear_gt_10mw_local": "2023-04-15 23:00:00+02:00",
+    "pre": {
+      "hours": 37583,
+      "mean_price": 100.98,
+      "mean_nuclear_mw": 6304.4,
+      "mean_lignite_mw": 11026.8,
+      "negative_price_share_pct": 1.99
+    },
+    "post": {
+      "hours": 23785,
+      "mean_price": 84.9,
+      "mean_nuclear_mw": 0.0,
+      "mean_lignite_mw": 7963.3,
+      "negative_price_share_pct": 5.48
+    }
+  },
+  "D1_strict_cutoff_only_columns": 62,
+  "D1_rule": "Realised/coupled columns accessed only at t <= D-1 10:00 Europe/Berlin",
+  "annual_regimes": {
+    "2019": {
+      "hours": 8760,
+      "mean_price": 37.67,
+      "min_price": -90.01,
+      "max_price": 121.46,
+      "negative_hours": 211,
+      "non_positive_hours": 212,
+      "spike_hours_gt_200": 0,
+      "mean_load_mw": 57365.6,
+      "mean_gas_usd": 14.66
+    },
+    "2020": {
+      "hours": 8784,
+      "mean_price": 30.47,
+      "min_price": -83.94,
+      "max_price": 200.04,
+      "negative_hours": 298,
+      "non_positive_hours": 302,
+      "spike_hours_gt_200": 1,
+      "mean_load_mw": 55817.2,
+      "mean_gas_usd": 9.61
+    },
+    "2021": {
+      "hours": 8760,
+      "mean_price": 96.86,
+      "min_price": -69.0,
+      "max_price": 620.0,
+      "negative_hours": 139,
+      "non_positive_hours": 146,
+      "spike_hours_gt_200": 823,
+      "mean_load_mw": 58189.8,
+      "mean_gas_usd": 47.05
+    },
+    "2022": {
+      "hours": 8760,
+      "mean_price": 235.45,
+      "min_price": -19.04,
+      "max_price": 871.0,
+      "negative_hours": 68,
+      "non_positive_hours": 75,
+      "spike_hours_gt_200": 4642,
+      "mean_load_mw": 55627.3,
+      "mean_gas_usd": 132.1
+    },
+    "2023": {
+      "hours": 8760,
+      "mean_price": 95.18,
+      "min_price": -500.0,
+      "max_price": 524.27,
+      "negative_hours": 301,
+      "non_positive_hours": 325,
+      "spike_hours_gt_200": 112,
+      "mean_load_mw": 52862.9,
+      "mean_gas_usd": 41.48
+    },
+    "2024": {
+      "hours": 8784,
+      "mean_price": 78.51,
+      "min_price": -135.45,
+      "max_price": 936.28,
+      "negative_hours": 457,
+      "non_positive_hours": 519,
+      "spike_hours_gt_200": 129,
+      "mean_load_mw": 53551.7,
+      "mean_gas_usd": 34.66
+    },
+    "2025": {
+      "hours": 8760,
+      "mean_price": 89.32,
+      "min_price": -250.32,
+      "max_price": 583.4,
+      "negative_hours": 576,
+      "non_positive_hours": 654,
+      "spike_hours_gt_200": 162,
+      "mean_load_mw": 53751.4,
+      "mean_gas_usd": 36.31
+    }
+  },
+  "clean_rows": 61368,
+  "duplicate_timestamps": 0,
+  "national_mean_load_mw": 55308.89
+}
