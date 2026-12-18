@@ -34,9 +34,9 @@ import pandas as pd  # noqa: E402
 from src import config as C  # noqa: E402
 from src.decision_engine import run_pillar1, run_pillar2, sensitivity_matrix  # noqa: E402
 from src.econometrics import acf_pacf, ljung_box, stationarity_tests, stl_decomposition  # noqa: E402
-from src.explainability import daily_top_drivers, error_heatmap, global_importance, hourly_top_drivers, shap_holdout  # noqa: E402
+from src.explainability import daily_top_drivers, error_heatmap, global_importance, hourly_top_drivers, shap_ensemble  # noqa: E402
 from src.features import build_features, feature_columns, run_three_stage_selection, save_selection  # noqa: E402
-from src.gemini_advisor import build_context_packet, run_briefings, select_iconic_days  # noqa: E402
+from src.gemini_advisor import build_context_packet, run_briefings, select_iconic_days, summarize_briefings  # noqa: E402
 from src.ml_core import set_global_seed  # noqa: E402
 from src.models_demand import run_demand_engine  # noqa: E402
 from src.models_price import run_price_engine  # noqa: E402
@@ -130,23 +130,32 @@ def main(argv=None) -> dict:
     assert len(pred) == 8760
 
     # ---------------------------------------------------------------- Wave 5: engine 3
-    pred, p1 = run_pillar1(pred)
+    pred, p1 = run_pillar1(pred, pri["validation"])
     tau, p2 = run_pillar2(pred, forensic["national_mean_load_mw"])
     pred["hedge_tau"] = tau.values
     pred["portfolio_load_mw"] = p2["summary"]["scale_alpha"] * pred["y_load"]
     pred["bid_p50_mw"], pred["bid_dynamic_mw"] = p2["bid_p50"], p2["bid_dyn"]
     sens = sensitivity_matrix(pred, forensic["national_mean_load_mw"])
     daily_fin = pd.DataFrame({"pillar1_gain_eur": p1["daily"]["gain_eur"], "pillar1_oracle_eur": p1["daily"]["oracle_gain_eur"],
+                              "pillar1_naive_eur": p1["daily"]["naive_gain_eur"],
                               "pillar2_saving_eur": p2["daily"]["saving"]})
     t = stage("engine3_milp_and_hedge", t, timings)
 
     # ---------------------------------------------------------------- explainability
-    te_rows_p, shap_p, base_p = shap_holdout(pri["runs"]["lgbm"], F, pri["cols"], pri["segments"])
-    te_rows_d, shap_d, base_d = shap_holdout(dem["runs"]["lgbm"], F, dem["cols"], dem["segments"])
-    order_p = np.argsort(te_rows_p)
-    shap_p, base_p, te_rows_p = shap_p[order_p], base_p[order_p], te_rows_p[order_p]
-    order_d = np.argsort(te_rows_d)
-    shap_d, te_rows_d = shap_d[order_d], te_rows_d[order_d]
+    anchor_all = F["price_anchor_7d_cutoff"].to_numpy(dtype=float)
+    ex_p = shap_ensemble(pri["runs"], dict(zip(pri["members"], pri["weights"])), F, pri["cols"], pri["segments"],
+                         anchor_all, level_members={"direct", "cat_level"},
+                         tree_members={"lgbm", "direct", "cat", "cat_level"})
+    ex_d = shap_ensemble(dem["runs"], dict(zip(dem["members"], dem["weights"])), F, dem["cols"], dem["segments"],
+                         F["load_forecast_mw"].to_numpy(dtype=float), tree_members={"lgbm", "cat"})
+    order_p, order_d = np.argsort(ex_p["rows"]), np.argsort(ex_d["rows"])
+    te_rows_p, shap_p = ex_p["rows"][order_p], ex_p["phi"][order_p]
+    base_p, nontree_p = ex_p["base"][order_p], ex_p["non_tree"][order_p]
+    te_rows_d, shap_d = ex_d["rows"][order_d], ex_d["phi"][order_d]
+    recon = anchor_all[te_rows_p] + base_p + nontree_p + shap_p.sum(axis=1)
+    flag_p = pred["price_M5_Flagship_Anchored_Ensemble_CQR"].to_numpy()
+    shap_recon_err = float(np.max(np.abs(recon - flag_p)))
+    assert shap_recon_err < 0.05, f"ensemble SHAP does not reconstruct the flagship ({shap_recon_err:.3f})"
     drivers = hourly_top_drivers(shap_p, pri["cols"], k=3)
     for c in drivers.columns:
         pred[f"price_{c}"] = drivers[c].values
@@ -160,7 +169,8 @@ def main(argv=None) -> dict:
         waterfalls[name] = {
             "ts_local": str(pred.loc[i, "ts_local"]), "actual_price": float(pred.loc[i, "y_price"]),
             "anchor_7d": float(pred.loc[i, "price_anchor_7d_cutoff"]), "shap_base_value": float(base_p[i]),
-            "lgbm_prediction": float(pred.loc[i, "price_anchor_7d_cutoff"] + base_p[i] + sv.sum()),
+            "non_tree_members": float(nontree_p[i]),
+            "ensemble_reconstruction": float(recon[i]),
             "flagship_p50": float(pred.loc[i, "price_M5_Flagship_Anchored_Ensemble_CQR"]),
             "top_contributions": {pri["cols"][j]: float(sv[j]) for j in top},
         }
@@ -189,17 +199,14 @@ def main(argv=None) -> dict:
         "pillar2_quantile_hedge": p2["summary"],
         "sensitivity_matrix": sens,
         "combined_annual_value_eur": p1["summary"]["annual_gain_eur"] + p2["summary"]["annual_saving_eur"],
+        "ml_alpha_vs_naive_desk_eur": p1["summary"]["ml_uplift_vs_naive_eur"] + p2["summary"]["annual_saving_eur"],
+        "combined_net_wear_range_eur": [
+            min(v["net_gain_eur"] for v in p1["summary"]["wear_sensitivity"].values()) + p2["summary"]["annual_saving_eur"],
+            max(v["net_gain_eur"] for v in p1["summary"]["wear_sensitivity"].values()) + p2["summary"]["annual_saving_eur"]],
         "asset": {"power_mw": C.FLEX_POWER_MW, "capacity_mwh": C.FLEX_CAPACITY_MWH, "roundtrip_eff": C.FLEX_ROUNDTRIP_EFF,
                   "wear_cost_eur_mwh": C.WEAR_COST_EUR_MWH},
     }
-    gem_summary = {
-        "served_from": gem["served_from"], "all_live": gem["all_live"],
-        "days": {k: {"date": v["packet"]["delivery_date"], "mode": v["mode"], "guardrails_passed": v["guardrail_audit"]["passed"],
-                     "regime": v["risk_gate"]["desk_execution_regime"], "tail_risk": v["risk_gate"]["tail_risk_severity"],
-                     "headline": v["memo"]["headline"]} for k, v in gem["briefings"].items()},
-        "all_guardrails_passed": all(v["guardrail_audit"]["passed"] for v in gem["briefings"].values()),
-        "models": {"decision": C.GEMINI_DECISION_MODEL, "reasoning": C.GEMINI_REASONING_MODEL},
-    }
+    gem_summary = summarize_briefings(gem)
     y25 = forensic["annual_regimes"]["2025"]
     kpis = {
         "demand_mae_mw": dm["holdout_2025"]["M4_Flagship_Ensemble_CQR"]["mae"],
@@ -223,6 +230,16 @@ def main(argv=None) -> dict:
         "pillar2_ci95_low_eur": p2["summary"]["bootstrap_ci95"][0],
         "pillar2_ci95_high_eur": p2["summary"]["bootstrap_ci95"][1],
         "combined_annual_eur": fin["combined_annual_value_eur"],
+        "combined_net_wear_low_eur": fin["combined_net_wear_range_eur"][0],
+        "combined_net_wear_high_eur": fin["combined_net_wear_range_eur"][1],
+        "pillar1_naive_dispatch_eur": p1["summary"]["naive_dispatch_gain_eur"],
+        "pillar1_ml_uplift_eur": p1["summary"]["ml_uplift_vs_naive_eur"],
+        "pillar1_ml_uplift_ci95_low_eur": p1["summary"]["ml_uplift_bootstrap_ci95"][0],
+        "naive_oracle_capture_pct": p1["summary"]["naive_oracle_capture_pct"],
+        "pillar1_cycles": p1["summary"]["equivalent_full_cycles"],
+        "pillar2_dynamic_uplift_eur": p2["summary"]["dynamic_regime_uplift_eur"],
+        "pillar2_static_tau_eur": p2["summary"]["static_tau_saving_eur"],
+        "ml_alpha_total_eur": fin["ml_alpha_vs_naive_desk_eur"],
         "nonpositive_hours_2025": y25["non_positive_hours"],
         "negative_hours_2025": y25["negative_hours"],
         "mean_price_2025": y25["mean_price"],
@@ -237,7 +254,8 @@ def main(argv=None) -> dict:
         "headline_kpis": kpis,
         "data": {k: forensic[k] for k in ("raw_rows", "clean_rows", "D2_boundary_rows_dropped", "D3_ntc_nulls", "D3_ntc_null_pct",
                                           "D4_commodity_nulls_before", "D5_load_forecast_nulls", "D6_nuclear_phaseout",
-                                          "annual_regimes", "national_mean_load_mw")},
+                                          "annual_regimes", "national_mean_load_mw",
+                                          "national_mean_load_all_years_mw")},
         "econometrics": econ,
         "feature_selection": {
             k: {"n_candidates": sel[k]["stage2"]["n_candidates"], "n_selected_shadow": sel[k]["stage2"]["n_selected"],
@@ -249,7 +267,8 @@ def main(argv=None) -> dict:
         "price": pm,
         "financials": fin,
         "explainability": {"price_top15_mean_abs_shap": imp_p.head(15).to_dict(), "load_top15_mean_abs_shap": imp_d.head(15).to_dict(),
-                           "waterfalls": waterfalls},
+                           "waterfalls": waterfalls, "price_tree_weight_share": ex_p["tree_weight_share"],
+                           "load_tree_weight_share": ex_d["tree_weight_share"], "price_reconstruction_max_abs_err": shap_recon_err},
         "gemini": gem_summary,
         "runtime_s": {},
     }

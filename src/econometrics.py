@@ -8,6 +8,17 @@ import pandas as pd
 from scipy import stats
 
 
+def stationarity_verdict(adf_p: float, kpss_p: float) -> str:
+    """Plain-language reading of the ADF (H0 unit root) / KPSS (H0 stationary) pair at the 5% level."""
+    if adf_p < 0.05 and kpss_p >= 0.05:
+        return "stationary"
+    if adf_p >= 0.05 and kpss_p < 0.05:
+        return "unit root"
+    if adf_p < 0.05 and kpss_p < 0.05:
+        return "tests disagree: shifting level"
+    return "inconclusive"
+
+
 def stationarity_tests(series: pd.Series, name: str, maxlag: int = 48) -> dict:
     """ADF (H0: unit root) and KPSS (H0: stationary) on an hourly series."""
     from statsmodels.tsa.stattools import adfuller, kpss
@@ -25,10 +36,7 @@ def stationarity_tests(series: pd.Series, name: str, maxlag: int = 48) -> dict:
         "adf_lags": int(adf[2]),
         "kpss_stat": float(kp[0]),
         "kpss_pvalue": float(kp[1]),
-        "verdict": (
-            "stationary" if adf[1] < 0.05 and kp[1] >= 0.05
-            else "trend/unit-root signature" if adf[1] >= 0.05 or kp[1] < 0.05 else "inconclusive"
-        ),
+        "verdict": stationarity_verdict(float(adf[1]), float(kp[1])),
     }
 
 

@@ -263,7 +263,12 @@ def predict_segments(run: SegmentRun, F, cols, segments) -> np.ndarray:
 
 
 def tune_lgbm_optuna(F, cols, r, folds, n_trials: int = 25, scale: float = 1.0) -> dict:
-    """Fast Optuna (TPE, seed 42) search of LightGBM point hyper-parameters on the most recent folds."""
+    """Optuna (TPE, seed 42) search of LightGBM point hyper-parameters.
+
+    Only MAE-consistent losses (L1 / Huber) are searched, so an anchored model is always compared with
+    the level-space model under the same robust loss. Tree size is bounded (31-127 leaves, >= 30 rows
+    per leaf) to generalise across price regimes, and the folds are averaged with linear recency weights.
+    """
     import lightgbm as lgb
     import optuna
 
@@ -272,12 +277,12 @@ def tune_lgbm_optuna(F, cols, r, folds, n_trials: int = 25, scale: float = 1.0) 
            F.iloc[f.val_idx][cols].to_numpy(), r[f.val_idx]) for f in folds]
 
     def objective(trial):
-        obj = trial.suggest_categorical("objective", ["l1", "huber", "l2"])
+        obj = trial.suggest_categorical("objective", ["l1", "huber"])
         params = dict(
             n_estimators=trial.suggest_int("n_estimators", 300, 1200, step=100),
             learning_rate=trial.suggest_float("learning_rate", 0.015, 0.1, log=True),
-            num_leaves=trial.suggest_int("num_leaves", 31, 255, log=True),
-            min_child_samples=trial.suggest_int("min_child_samples", 10, 200, log=True),
+            num_leaves=trial.suggest_int("num_leaves", 31, 127, log=True),
+            min_child_samples=trial.suggest_int("min_child_samples", 30, 200, log=True),
             colsample_bytree=trial.suggest_float("colsample_bytree", 0.4, 1.0),
             subsample=trial.suggest_float("subsample", 0.6, 1.0),
             subsample_freq=1,
@@ -290,7 +295,7 @@ def tune_lgbm_optuna(F, cols, r, folds, n_trials: int = 25, scale: float = 1.0) 
         for Xtr, ytr, w, Xva, yva in Xs:
             m = lgb.LGBMRegressor(random_state=SEED, verbose=-1, n_jobs=-1, **params).fit(Xtr, ytr, sample_weight=w)
             maes.append(np.mean(np.abs(m.predict(Xva) - yva)))
-        return float(np.mean(maes))
+        return float(np.average(maes, weights=np.arange(1, len(maes) + 1)))
 
     study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=SEED))
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False)

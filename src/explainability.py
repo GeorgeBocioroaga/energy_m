@@ -1,7 +1,13 @@
-"""Explainability: exact TreeSHAP attributions for the Optuna-LightGBM members of Engines 1 & 2.
+"""Explainability: exact TreeSHAP attributions of the flagship ensembles of Engines 1 & 2.
 
-Each 2025 quarter is explained with the model that actually produced its forecasts, so the
-attributions (in MW for demand, EUR/MWh for the price residual) are faithful to the holdout.
+Each 2025 quarter is explained with the models that actually produced its forecasts. The ensemble
+attribution is the blend-weighted sum of the TreeSHAP values of every tree member (LightGBM and
+CatBoost, anchored or level-space), so
+
+    flagship = anchor + base_value + non_tree_term + sum_j phi_j
+
+holds exactly for every hour, where ``non_tree_term`` is the weighted output of the Spline-Ridge and
+24h-net members (reported as a single bar in the waterfalls).
 """
 from __future__ import annotations
 
@@ -24,6 +30,55 @@ def shap_holdout(run: SegmentRun, F: pd.DataFrame, cols: list[str], segments: li
         vals.append(sv)
         bases.append(np.full(len(seg.val_idx), float(np.ravel(expl.expected_value)[0])))
     return np.concatenate(rows), np.vstack(vals), np.concatenate(bases)
+
+
+def _tree_shap(model, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(phi[n, k], base[n]) for a fitted LightGBM or CatBoost learner wrapper."""
+    est = model.model
+    if est.__class__.__module__.startswith("catboost"):
+        from catboost import Pool
+
+        sv = np.asarray(est.get_feature_importance(Pool(X), type="ShapValues"))
+        return sv[:, :-1], sv[:, -1]
+    import shap
+
+    expl = shap.TreeExplainer(est)
+    phi = np.asarray(expl.shap_values(X, check_additivity=False))
+    return phi, np.full(len(X), float(np.ravel(expl.expected_value)[0]))
+
+
+def shap_ensemble(runs: dict, weights: dict[str, float], F: pd.DataFrame, cols: list[str], segments: list,
+                  anchor: np.ndarray, level_members: set[str] = frozenset(), tree_members: set[str] = frozenset(),
+                  n_quarters: int = 4) -> dict:
+    """Blend-weighted TreeSHAP over the 2025 quarterly refits.
+
+    ``weights`` maps run keys to convex blend weights; level-space members explain the price level,
+    so their base value is shifted by -anchor to express them in residual units.
+    Returns rows (positional), phi, base, non_tree (all aligned) and the tree weight share.
+    """
+    segs = segments[-n_quarters:]
+    rows = np.concatenate([s.val_idx for s in segs])
+    phi = np.zeros((len(rows), len(cols)))
+    base = np.zeros(len(rows))
+    non_tree = np.zeros(len(rows))
+    for key, w in weights.items():
+        if w <= 0:
+            continue
+        run = runs[key]
+        if key not in tree_members:
+            non_tree += w * run.preds[rows]
+            continue
+        off = 0
+        for model, seg in zip(run.models[-n_quarters:], segs):
+            n = len(seg.val_idx)
+            p_k, b_k = _tree_shap(model, F.iloc[seg.val_idx][cols].to_numpy())
+            if key in level_members:
+                b_k = b_k - anchor[seg.val_idx]
+            phi[off:off + n] += w * p_k
+            base[off:off + n] += w * b_k
+            off += n
+    share = float(sum(w for k, w in weights.items() if k in tree_members))
+    return {"rows": rows, "phi": phi, "base": base, "non_tree": non_tree, "tree_weight_share": share}
 
 
 def global_importance(shap_vals: np.ndarray, cols: list[str]) -> pd.Series:

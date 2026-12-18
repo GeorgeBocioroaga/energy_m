@@ -64,3 +64,20 @@ def test_leakage_detector_has_power(raw_df, clean_features):
     # A contemporaneous neighbour price (EUPHEMIA) would leak as well.
     c = clean_mut.loc[clean_mut["delivery_date"] == day, "price_fr_eur_mwh"].to_numpy()
     assert (c == 999999.0).all()
+
+
+def test_forecast_horizon_is_exact_across_dst(clean_features):
+    """F10: the horizon is measured in UTC from the D-1 10:00 cutoff; the two 02:00 hours of 26 Oct 2025 are 16 h and 17 h."""
+    f = clean_features
+    oct26 = f[f["delivery_date"] == pd.Timestamp("2025-10-26")].sort_values("ts_utc")
+    assert len(oct26) == 25
+    two_am = oct26[oct26["hour_local"] == 2]
+    assert two_am["forecast_horizon_h"].tolist() == [16.0, 17.0]
+    assert [str(t) for t in two_am["ts_local"]] == ["2025-10-26 02:00:00+02:00", "2025-10-26 02:00:00+01:00"]
+    assert np.all(np.diff(oct26["forecast_horizon_h"].to_numpy()) == 1.0)
+    mar30 = f[f["delivery_date"] == pd.Timestamp("2025-03-30")].sort_values("ts_utc")
+    assert len(mar30) == 23 and mar30["forecast_horizon_h"].iloc[0] == 14.0 and mar30["forecast_horizon_h"].iloc[-1] == 36.0
+    expected = (pd.to_datetime(f["ts_utc"], utc=True) - pd.to_datetime(f["delivery_date"].map(
+        lambda d: cutoff_timestamp_local(d).tz_convert("UTC")), utc=True)).dt.total_seconds() / 3600
+    assert np.array_equal(f["forecast_horizon_h"].to_numpy(), expected.to_numpy())
+    assert f["forecast_horizon_h"].between(13, 38).all()

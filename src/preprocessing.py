@@ -1,4 +1,4 @@
-"""Forensic sanitisation of the raw DE-LU frame (traps D1-D6) and the causal column contract.
+"""Causal cleaning of the raw DE-LU frame (six market-data anomalies, D1-D6) and the column contract.
 
 The four column lists below are *disjoint* and jointly cover all 75 non-timestamp columns.
 Only ``EX_ANTE_DA_FORECAST_COLS`` and ``WEATHER_COLS`` may be used at delivery hour ``t``;
@@ -20,6 +20,7 @@ from src.config import (
     LOCAL_TZ,
     NUCLEAR_PHASEOUT_UTC,
     PROCESSED_DIR,
+    TEST_YEAR,
 )
 
 # ----------------------------------------------------------------------------- causal column contract
@@ -107,7 +108,7 @@ def cutoff_timestamp_local(delivery_date: pd.Timestamp) -> pd.Timestamp:
 def lookup_at_or_before_cutoff(daily_table: pd.DataFrame, delivery_dates: pd.Series) -> pd.DataFrame:
     """Map a table indexed by *cutoff date* (local date whose 10:00 row produced the stats)
     onto delivery hours of day D, using cutoff date D-1. This is the single legal access
-    path for ``STRICT_CUTOFF_ONLY_COLS`` and realised targets (trap D1)."""
+    path for ``STRICT_CUTOFF_ONLY_COLS`` and realised targets (anomaly D1)."""
     keys = pd.to_datetime(delivery_dates).dt.normalize() - pd.Timedelta(days=1)
     return daily_table.reindex(keys.values).set_axis(delivery_dates.index)
 
@@ -119,7 +120,7 @@ def cutoff_rows(df: pd.DataFrame) -> pd.Series:
 
 # ----------------------------------------------------------------------------- sanitisation
 def sanitize(raw: pd.DataFrame, write_report: bool = False) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Apply the forensic rules D1-D6 and return ``(clean_df, audit_report)``.
+    """Apply the cleaning rules D1-D6 and return ``(clean_df, report)``.
 
     The transformation is strictly causal: only forward fills (plus a single documented
     warm-up back-fill at the very first hours of 2019) and shift-based imputations.
@@ -218,7 +219,10 @@ def sanitize(raw: pd.DataFrame, write_report: bool = False) -> tuple[pd.DataFram
     }
     report["clean_rows"] = int(len(df))
     report["duplicate_timestamps"] = int(df["ts_utc"].duplicated().sum())
-    report["national_mean_load_mw"] = round(float(df["load_actual_mw"].mean()), 2)
+    # Portfolio scaling uses the pre-holdout years only, so nothing realised in the 2025 test year leaks into it.
+    report["national_mean_load_train_2019_2024_mw"] = round(float(df.loc[yr < TEST_YEAR, "load_actual_mw"].mean()), 2)
+    report["national_mean_load_all_years_mw"] = round(float(df["load_actual_mw"].mean()), 2)  # informative only
+    report["national_mean_load_mw"] = report["national_mean_load_train_2019_2024_mw"]
 
     if write_report:
         PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
@@ -229,7 +233,9 @@ def sanitize(raw: pd.DataFrame, write_report: bool = False) -> tuple[pd.DataFram
 def build_clean_dataset(force: bool = False) -> pd.DataFrame:
     """Load, sanitise and cache the clean frame as parquet (``data/processed``)."""
     if CLEAN_DATA_PATH.exists() and FORENSIC_REPORT_PATH.exists() and not force:
-        return pd.read_parquet(CLEAN_DATA_PATH)
+        cached = json.loads(FORENSIC_REPORT_PATH.read_text(encoding="utf-8"))
+        if "national_mean_load_train_2019_2024_mw" in cached:  # older caches predate the pre-holdout scaling mean
+            return pd.read_parquet(CLEAN_DATA_PATH)
     from src.data_loader import load_raw_dataset
 
     df, _ = sanitize(load_raw_dataset(), write_report=True)

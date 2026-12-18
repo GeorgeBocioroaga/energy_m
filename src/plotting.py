@@ -19,6 +19,7 @@ import pandas as pd  # noqa: E402
 from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm  # noqa: E402
 
 from src.config import FIGURES_DIR, PALETTE, PROCESSED_DIR, QUANTILE_GRID  # noqa: E402
+from src.labels import label  # noqa: E402
 
 P = PALETTE
 DPI = 300
@@ -38,33 +39,19 @@ FIG_FILES = {
     13: "fig13_shap_waterfalls_case_studies.png",
     14: "fig14_error_forensics_heatmap.png",
 }
-PRETTY = {
-    "residual_load_forecast_mw": "Residual load forecast",
-    "price_anchor_7d_cutoff": "7-day price anchor",
-    "srmc_gas_proxy": "SRMC gas proxy",
-    "interaction_resload_x_srmc": "Residual load × SRMC gas",
-    "neg_hours_count_7d_cutoff": "Non-positive hours (7d)",
-    "price_profile_7d_vs_anchor": "Same-hour profile vs anchor",
-    "resid_vs_daily_mean_mw": "Residual load vs daily mean",
-    "ren_penetration_pct": "Renewable penetration",
-    "price_max_7d_cutoff": "Max price (7d)",
-    "price_min_7d_cutoff": "Min price (7d)",
-    "forecast_solar_mw": "Solar forecast",
-    "solar_share_pct": "Solar share of load",
-    "daily_min_residual_load_mw": "Daily min residual load",
-    "daily_max_residual_load_mw": "Daily max residual load",
-    "price_diff_lag48": "Price lag 48h vs anchor",
-    "tso_bias_28d_hour_mean": "TSO bias (28d, same hour)",
-    "tso_bias_7d_hour_mean": "TSO bias (7d, same hour)",
-    "tso_bias_24h_cutoff": "TSO bias (24h to cutoff)",
-    "load_forecast_mw": "TSO load forecast",
-    "daily_mean_temp_degc": "Daily mean temperature",
-}
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
+def _verdict(adf_p: float, kpss_p: float) -> str:
+    if adf_p < 0.05 and kpss_p >= 0.05:
+        return "stationary"
+    if adf_p >= 0.05 and kpss_p < 0.05:
+        return "unit root"
+    return "tests disagree: shifting level" if adf_p < 0.05 else "inconclusive"
+
+
 def pretty(name: str) -> str:
-    return PRETTY.get(name, name.replace("_", " ").replace(" mw", " (MW)").replace(" pct", " %"))
+    return label(name)
 
 
 def set_style() -> None:
@@ -252,7 +239,7 @@ def fig05(ctx):
         ax.plot(d["delivery_date"] + pd.to_timedelta(d["hour_local"], unit="h"), series, color=col, lw=0.35)
         s = st[key]
         _box(ax, f"ADF p {'< 0.001' if s['adf_pvalue'] < 1e-3 else '= ' + format(s['adf_pvalue'], '.3f')}  (H0: unit root)\nKPSS p = {s['kpss_pvalue']:.2f}  (H0: stationary)\n"
-                 f"Verdict 2019-2024: {s['verdict']}", loc=(0.02, 0.97))
+                 f"Verdict 2019-2024: {_verdict(s['adf_pvalue'], s['kpss_pvalue'])}", loc=(0.02, 0.97))
         ax.set_title(title)
         ax.set_ylabel("EUR/MWh")
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%b"))
@@ -412,7 +399,7 @@ def fig09(ctx):
     axes[1].set_ylabel("True positive rate")
     axes[1].legend(loc="lower right")
     axes[1].set_title("(b) ROC")
-    fr, mp = calibration_curve(y, p, n_bins=10, strategy="quantile")
+    fr, mp = calibration_curve(y, p, n_bins=10, strategy="uniform")
     axes[2].plot([0, 1], [0, 1], color="#94A3B8", ls=":")
     axes[2].plot(mp, fr, marker="o", color=P["violet"], lw=2, label=f"Isotonic-calibrated (Brier {m['negative']['brier']:.3f})")
     axes[2].set_xlabel("Predicted P(price ≤ 0)")
@@ -430,7 +417,10 @@ def fig10(ctx):
     x = w["ts_local"].dt.tz_localize(None)
     fig, axes = plt.subplots(3, 1, figsize=(12.5, 7.6), sharex=True, constrained_layout=True, gridspec_kw={"height_ratios": [1.3, 1, 0.9]})
     axes[0].plot(x, w["y_price"], color=P["navy"], lw=1.8, label="Actual EPEX DA price (settlement)")
-    axes[0].plot(x, w["price_risk_adjusted"], color=P["blue"], lw=1.4, ls="--", label="Risk-adjusted forecast 0.2·P10 + 0.6·P50 + 0.2·P90 (dispatch)")
+    sig = ctx["metrics"]["financials"]["pillar1_spot_arbitrage"]["dispatch_signal"]
+    sig_lab = {"p50": "Forecast P50", "mix_02_06_02": "Forecast 0.2·P10 + 0.6·P50 + 0.2·P90",
+               "quantile_grid_mean": "Forecast mean of the P10-P90 quantile grid"}[sig]
+    axes[0].plot(x, w["price_dispatch_signal"], color=P["blue"], lw=1.4, ls="--", label=f"{sig_lab} (dispatch signal)")
     axes[0].axhline(0, color="#94A3B8", lw=0.8)
     axes[0].set_ylabel("EUR/MWh")
     axes[0].legend(loc="lower left", fontsize=8)
@@ -461,28 +451,30 @@ def fig11(ctx):
     ax = axes[0]
     x = pd.to_datetime(daily.index)
     ax.plot(x, daily["pillar1_oracle_eur"].cumsum() / 1e6, color="#94A3B8", ls="--", lw=1.2, label="Perfect-foresight oracle (Pillar 1)")
-    ax.plot(x, daily["pillar1_gain_eur"].cumsum() / 1e6, color=P["emerald"], lw=2.2, label="Pillar 1 · MILP spot arbitrage (real prices)")
+    ax.plot(x, daily["pillar1_gain_eur"].cumsum() / 1e6, color=P["emerald"], lw=2.2, label="Pillar 1 · MILP on the ML forecast")
+    ax.plot(x, daily["pillar1_naive_eur"].cumsum() / 1e6, color=P["emerald"], lw=1.2, ls=":", label="Same MILP on the D-7 naive price")
     ax.plot(x, daily["pillar2_saving_eur"].cumsum() / 1e6, color=P["blue"], lw=2.2, label="Pillar 2 · quantile hedge vs P50 bidding")
     ax.plot(x, (daily["pillar1_gain_eur"] + daily["pillar2_saving_eur"]).cumsum() / 1e6, color=P["navy"], lw=2.6, label="Combined")
     ax.set_ylabel("Cumulative EUR million (2025)")
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b"))
     ax.legend(loc="upper left")
     p1, p2 = m["pillar1_spot_arbitrage"], m["pillar2_quantile_hedge"]
-    ax.set_title(f"(a) Oracle capture {p1['oracle_capture_ratio_pct']:.1f}% · combined EUR {m['combined_annual_value_eur'] / 1e6:.2f}m")
+    ax.set_title(f"(a) Oracle capture {p1['oracle_capture_ratio_pct']:.1f}% (naive {p1['naive_oracle_capture_pct']:.1f}%) · "
+                 f"ML uplift €{p1['ml_uplift_vs_naive_eur'] / 1e6:.2f}m")
     ax = axes[1]
     for dist, s, col, lab in [(ctx["boot_p1"], p1, P["emerald"], "Pillar 1"), (ctx["boot_p2"], p2, P["blue"], "Pillar 2")]:
         ax.hist(np.asarray(dist) / 1e6, bins=40, color=col, alpha=0.55, label=f"{lab}: 95% CI [{s['bootstrap_ci95'][0] / 1e6:.2f}, {s['bootstrap_ci95'][1] / 1e6:.2f}] m")
         for v in s["bootstrap_ci95"]:
             ax.axvline(v / 1e6, color=col, ls="--", lw=1)
     ax.axvline(0, color=P["coral"], lw=1)
-    ax.set_xlabel("Annual value (EUR million), daily block bootstrap B = 2,000")
+    ax.set_xlabel("Annual value (EUR million), circular 7-day block bootstrap, B = 2,000")
     ax.set_ylabel("resamples (first 400 shown)")
     ax.legend(loc="upper left", bbox_to_anchor=(0.20, 1.0), fontsize=8)
     ax.set_ylim(0, ax.get_ylim()[1] * 1.25)
     _box(ax, f"Pillar 2 daily CVaR95 of imbalance cost\n{p2['cvar95_daily_penalty_p50_eur']:,.0f} → {p2['cvar95_daily_penalty_dynamic_eur']:,.0f} EUR "
              f"(−{p2['cvar95_reduction_pct']:.1f}%)", loc=(0.22, 0.80), fs=8)
     ax.set_title("(b) Both pillars strictly positive at 95%")
-    return _save(fig, 11, "Fig 11 · Audited 2025 P&L: cumulative value & bootstrap confidence")
+    return _save(fig, 11, "Fig 11 · 2025 out-of-time P&L: cumulative value & bootstrap confidence")
 
 
 def _beeswarm(ax, sv, X, cols, top=15):
@@ -505,7 +497,7 @@ def fig12(ctx):
     sv, X, cols = ctx["shap_price"], ctx["X_price_2025"], ctx["price_cols"]
     fig, axes = plt.subplots(1, 2, figsize=(13, 6.2), constrained_layout=True, gridspec_kw={"width_ratios": [1.1, 1]})
     _beeswarm(axes[0], sv, X, cols)
-    axes[0].set_xlabel("SHAP value on the price residual (EUR/MWh)")
+    axes[0].set_xlabel("Contribution to the flagship price (EUR/MWh)")
     axes[0].set_title("(a) Global drivers 2025 (blue = low, red = high value)")
     j, k = cols.index("residual_load_forecast_mw"), cols.index("srmc_gas_proxy")
     sc = axes[1].scatter(X[:, j] / 1000, sv[:, j], c=X[:, k], cmap="viridis", s=4, alpha=0.6, rasterized=True)
@@ -513,9 +505,11 @@ def fig12(ctx):
     cb.set_label("SRMC gas proxy")
     axes[1].axhline(0, color="#94A3B8", lw=0.8)
     axes[1].set_xlabel("Residual load forecast (GW)")
-    axes[1].set_ylabel("SHAP(residual load) EUR/MWh")
+    axes[1].set_ylabel("Residual-load contribution (EUR/MWh)")
     axes[1].set_title("(b) SHAP dependence recovers the S-curve")
-    return _save(fig, 12, "Fig 12 · Explainability: TreeSHAP on the anchored LightGBM price model")
+    share = ctx["metrics"]["explainability"]["price_tree_weight_share"]
+    return _save(fig, 12, f"Fig 12 · Explainability: blend-weighted TreeSHAP of the flagship price ensemble "
+                          f"(tree members, {share:.0%} of the blend)")
 
 
 def fig13(ctx):
@@ -526,8 +520,8 @@ def fig13(ctx):
         w = wf[key]
         start = w["anchor_7d"] + w["shap_base_value"]
         items = sorted(w["top_contributions"].items(), key=lambda kv: abs(kv[1]))
-        other = w["lgbm_prediction"] - start - sum(v for _, v in items)
-        items = [("all other features", other)] + items
+        other = w["ensemble_reconstruction"] - start - w["non_tree_members"] - sum(v for _, v in items)
+        items = [("Spline-Ridge + 24h net members", w["non_tree_members"]), ("All other features", other)] + items
         cum = start
         path = [start]
         for row, (name, val) in enumerate(items):
@@ -540,14 +534,14 @@ def fig13(ctx):
         ax.set_xlim(lo - 0.12 * (hi - lo), hi + 0.08 * (hi - lo))
         ax.set_yticks(range(len(items)), [pretty(n) for n, _ in items], fontsize=8)
         ax.axvline(start, color=P["slate"], ls=":", lw=1)
-        ax.axvline(w["lgbm_prediction"], color=P["blue"], ls="--", lw=1.2)
+        ax.axvline(w["ensemble_reconstruction"], color=P["blue"], ls="--", lw=1.2)
         ax.axvline(w["actual_price"], color=P["navy"], lw=1.5)
         _box(ax, f"{pd.Timestamp(w['ts_local']).strftime('%d %b %Y %H:%M')}\nAnchor + base: {start:,.1f}\n"
-                 f"LGBM prediction: {w['lgbm_prediction']:,.1f}\nFlagship P50: {w['flagship_p50']:,.1f}\nActual: {w['actual_price']:,.1f} EUR/MWh",
+                 f"Flagship forecast: {w['flagship_p50']:,.1f}\nActual: {w['actual_price']:,.1f} EUR/MWh",
              loc=(0.45, 0.42) if key.startswith("dunkel") else (0.12, 0.42), fs=8)
         ax.set_xlabel("EUR/MWh")
         ax.set_title(title)
-    return _save(fig, 13, "Fig 13 · Local SHAP waterfalls: the two 2025 extremes explained")
+    return _save(fig, 13, "Fig 13 · Local SHAP waterfalls of the flagship ensemble: the two 2025 extremes")
 
 
 def fig14(ctx):
@@ -561,7 +555,7 @@ def fig14(ctx):
     axes[0].grid(False)
     cb = fig.colorbar(im, ax=axes[0], pad=0.01)
     cb.set_label("Price MAE (EUR/MWh)")
-    axes[0].set_title("(a) Where the price model errs: evening ramps & winter scarcity")
+    axes[0].set_title("(a) Where the price model errs: evening solar-sunset ramps & scarcity spikes")
     ax = axes[1]
     d, p = m["demand"]["nwp_stress_test"], m["price"]["nwp_stress_test"]
     labels = ["Demand\n(MAE, MW / 10)", "Price\n(MAE, EUR/MWh)"]
@@ -570,12 +564,12 @@ def fig14(ctx):
     xx = np.arange(2)
     b1 = ax.bar(xx - 0.18, era, 0.36, color=P["blue"], label="ERA5-like observed weather")
     b2 = ax.bar(xx + 0.18, nwp, 0.36, color=P["amber"], label="Perturbed 24-36 h NWP (AR(1) noise)")
-    ax.bar_label(b2, labels=[f"+{d['degradation_pct']:.1f}%", f"+{p['degradation_pct']:.1f}%"], padding=2, fontsize=9)
+    ax.bar_label(b2, labels=[f"{d['degradation_pct']:+.2f}%", f"{p['degradation_pct']:+.2f}%"], padding=2, fontsize=9)
     ax.set_xticks(xx, labels)
     ax.set_ylim(0, max(nwp + era) * 1.25)
     ax.legend(loc="upper left", fontsize=8)
     ax.set_title("(b) NWP stress test: robust to forecast weather")
-    return _save(fig, 14, "Fig 14 · Error forensics & robustness to numerical-weather-prediction noise")
+    return _save(fig, 14, "Fig 14 · Where the errors are & robustness to weather-forecast noise")
 
 
 FIGURE_FUNCS = [fig01, fig02, fig03, fig04, fig05, fig06, fig07, fig08, fig09, fig10, fig11, fig12, fig13, fig14]

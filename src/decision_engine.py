@@ -1,20 +1,24 @@
 """Engine 3 -- Stochastic MILP flexible dispatch (Pillar 1) & bi-directional quantile hedging (Pillar 2).
 
 Pillar 1: for every 2025 delivery day the HiGHS MILP (``scipy.optimize.milp``) schedules the
-+-100 MW / 400 MWh asset against the risk-adjusted price p~_h = 0.2 P10 + 0.6 P50 + 0.2 P90
-(forecasts only). A binary mode variable forbids simultaneous charge/discharge. The schedule is
-then settled on the *actual* 2025 EPEX SPOT DE-LU prices. A perfect-foresight oracle with the
-same solver gives the capture ratio. ``scipy.optimize.linprog(method="highs")`` provides the LP
-relaxation bound for reference.
++-100 MW / 400 MWh asset against a forecast price signal. The signal (P50, the 0.2/0.6/0.2
+quantile mix, or the quantile-grid mean) is chosen on the Sep-Dec 2024 validation fold, never on
+2025; P50 stays unless an alternative earns at least 1% more there. A binary mode variable forbids simultaneous charge/discharge. Schedules are settled on the
+*actual* 2025 EPEX SPOT DE-LU prices and compared with (a) the same MILP run on the D-7 weekly
+naive price -- the desk's no-model baseline, which isolates the forecasting alpha from the asset's
+intrinsic spread value -- and (b) a perfect-foresight oracle. A wear-cost sweep re-solves the year
+at 0.5 / 5 / 10 EUR/MWh per leg (LFP degradation).
 
 Pillar 2: newsvendor volume hedging of the scaled 1,000 MW portfolio, bidding the conformal
 load quantile tau* = clip(c_u / (c_u + c_o), 0.15, 0.85) instead of the median, under a
 parametric imbalance-cost model and a 3x3 sensitivity grid.
 
-Both pillars report a 95 % daily block-bootstrap CI (B = 2,000 resamples of 365 days) and
-95 % daily VaR / CVaR.
+Both pillars report a 95 % circular block-bootstrap CI (B = 2,000 resamples of 365 days,
+7-day blocks wrapped around the year end) and 95 % daily VaR / CVaR.
 """
 from __future__ import annotations
+
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -73,44 +77,121 @@ def solve_daily_dispatch(prices: np.ndarray, asset: FlexAsset = ASSET, integer: 
     return {"charge": c, "discharge": d, "soc": np.clip(s, 0.0, E), "objective": float(res.fun) if ok else 0.0}
 
 
-def run_pillar1(pred: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Dispatch every 2025 day on forecasts, settle on actual prices, compare to the oracle."""
-    pred = pred.sort_values("ts_utc").copy()
-    p_tilde = 0.2 * pred["price_q10"] + 0.6 * pred["price_q50"] + 0.2 * pred["price_q90"]
-    pred["price_risk_adjusted"] = p_tilde
-    charge = np.zeros(len(pred))
-    discharge = np.zeros(len(pred))
-    soc = np.zeros(len(pred))
-    rows = []
-    for day, idx in pred.groupby("delivery_date").indices.items():
+def dispatch_signals(df: pd.DataFrame) -> dict[str, np.ndarray]:
+    """Candidate expected-price signals built from the conformal quantile grid (forecasts only)."""
+    g = np.asarray(QUANTILE_GRID)
+    Q = df[[f"price_q{int(round(t * 100)):02d}" for t in QUANTILE_GRID]].to_numpy(dtype=float)
+    grid_mean = np.trapezoid(Q, g, axis=1) / (g[-1] - g[0])
+    return {
+        "p50": df["price_q50"].to_numpy(dtype=float),
+        "mix_02_06_02": (0.2 * df["price_q10"] + 0.6 * df["price_q50"] + 0.2 * df["price_q90"]).to_numpy(dtype=float),
+        "quantile_grid_mean": grid_mean,
+    }
+
+
+def settle_year(df: pd.DataFrame, signal: np.ndarray, asset: FlexAsset = ASSET) -> pd.DataFrame:
+    """Dispatch each day on ``signal`` and settle on the realised price; one row per day."""
+    actual_all = df["y_price"].to_numpy(dtype=float)
+    rows, plans = [], np.zeros((len(df), 3))
+    for day, idx in df.groupby("delivery_date").indices.items():
         idx = np.sort(idx)
-        actual = pred["y_price"].to_numpy()[idx]
-        sol = solve_daily_dispatch(p_tilde.to_numpy()[idx])
-        orc = solve_daily_dispatch(actual)
-        lp = solve_daily_dispatch(actual, integer=False)
-        charge[idx], discharge[idx], soc[idx] = sol["charge"], sol["discharge"], sol["soc"]
+        sol = solve_daily_dispatch(signal[idx], asset)
+        actual = actual_all[idx]
+        thr = float(np.sum(sol["charge"] + sol["discharge"]))
         gain = float(np.sum((sol["discharge"] - sol["charge"]) * actual))
-        wear = float(ASSET.wear_cost_eur_mwh * np.sum(sol["charge"] + sol["discharge"]))
-        o_gain = float(np.sum((orc["discharge"] - orc["charge"]) * actual))
-        rows.append({
-            "delivery_date": day, "gain_eur": gain, "gain_net_wear_eur": gain - wear,
-            "oracle_gain_eur": o_gain, "lp_relaxation_gain_eur": float(np.sum((lp["discharge"] - lp["charge"]) * actual)),
-            "throughput_mwh": float(np.sum(sol["discharge"])),
-        })
-    pred["bess_charge_mw"], pred["bess_discharge_mw"], pred["bess_soc_mwh"] = charge, discharge, soc
-    pred["bess_net_grid_mw"] = charge - discharge
-    daily = pd.DataFrame(rows).set_index("delivery_date")
+        plans[idx, 0], plans[idx, 1], plans[idx, 2] = sol["charge"], sol["discharge"], sol["soc"]
+        rows.append({"delivery_date": day, "gain_eur": gain, "wear_eur": asset.wear_cost_eur_mwh * thr,
+                     "discharge_mwh": float(np.sum(sol["discharge"]))})
+    out = pd.DataFrame(rows).set_index("delivery_date")
+    out.attrs["plans"] = plans
+    return out
+
+
+MIN_SIGNAL_EDGE = 0.01   # an alternative to P50 must earn >= 1% more on validation to replace it
+
+
+def select_dispatch_signal(val: pd.DataFrame | None) -> tuple[str, dict]:
+    """Choose the dispatch signal on the Sep-Dec 2024 validation fold.
+
+    P50 is the default. A quantile blend replaces it only if it settles at least ``MIN_SIGNAL_EDGE``
+    more on validation: four months of arbitrage cannot separate sub-percent differences from noise.
+    """
+    if val is None or val.empty:
+        return "p50", {}
+    sig = dispatch_signals(val)
+    scores = {k: float(settle_year(val, v)["gain_eur"].sum()) for k, v in sig.items()}
+    best = max(scores, key=scores.get)
+    return (best if scores[best] >= (1 + MIN_SIGNAL_EDGE) * scores["p50"] else "p50"), scores
+
+
+def run_pillar1(pred: pd.DataFrame, validation: pd.DataFrame | None = None,
+                wear_grid: tuple[float, ...] = (0.5, 5.0, 10.0)) -> tuple[pd.DataFrame, dict]:
+    """Dispatch every 2025 day on forecasts, settle on actual prices, compare to naive and oracle."""
+    pred = pred.sort_values("ts_utc").reset_index(drop=True).copy()
+    choice, val_scores = select_dispatch_signal(validation)
+    signal = dispatch_signals(pred)[choice]
+    pred["price_dispatch_signal"] = signal
+
+    ml = settle_year(pred, signal)
+    plans = ml.attrs["plans"]
+    naive = settle_year(pred, pred["price_B0_Weekly_Naive"].to_numpy(dtype=float))
+    p50_gain = float(ml["gain_eur"].sum()) if choice == "p50" else float(settle_year(pred, pred["price_q50"].to_numpy(dtype=float))["gain_eur"].sum())
+    actual = pred["y_price"].to_numpy(dtype=float)
+    oracle = settle_year(pred, actual)
+    lp_gain = 0.0
+    for _, idx in pred.groupby("delivery_date").indices.items():
+        idx = np.sort(idx)
+        lp = solve_daily_dispatch(actual[idx], integer=False)
+        lp_gain += float(np.sum((lp["discharge"] - lp["charge"]) * actual[idx]))
+
+    pred["bess_charge_mw"], pred["bess_discharge_mw"], pred["bess_soc_mwh"] = plans[:, 0], plans[:, 1], plans[:, 2]
+    pred["bess_net_grid_mw"] = plans[:, 0] - plans[:, 1]
+    pred["bess_naive_net_grid_mw"] = naive.attrs["plans"][:, 0] - naive.attrs["plans"][:, 1]
+    daily = pd.DataFrame({
+        "gain_eur": ml["gain_eur"], "gain_net_wear_eur": ml["gain_eur"] - ml["wear_eur"],
+        "naive_gain_eur": naive["gain_eur"], "uplift_vs_naive_eur": ml["gain_eur"] - naive["gain_eur"],
+        "oracle_gain_eur": oracle["gain_eur"], "throughput_mwh": ml["discharge_mwh"],
+    })
+    cap = ASSET.capacity_mwh
+    wear_sens = {}
+    for wc in wear_grid:
+        a = replace(ASSET, wear_cost_eur_mwh=wc)
+        r_ml = ml if wc == ASSET.wear_cost_eur_mwh else settle_year(pred, signal, a)
+        r_nv = naive if wc == ASSET.wear_cost_eur_mwh else settle_year(pred, pred["price_B0_Weekly_Naive"].to_numpy(dtype=float), a)
+        net_ml = float((r_ml["gain_eur"] - r_ml["wear_eur"]).sum())
+        net_nv = float((r_nv["gain_eur"] - r_nv["wear_eur"]).sum())
+        wear_sens[f"{wc:g}"] = {
+            "wear_eur_mwh_per_leg": wc, "roundtrip_eur_mwh": 2 * wc,
+            "gross_gain_eur": float(r_ml["gain_eur"].sum()), "wear_cost_eur": float(r_ml["wear_eur"].sum()),
+            "net_gain_eur": net_ml, "naive_net_gain_eur": net_nv, "ml_uplift_net_eur": net_ml - net_nv,
+            "equivalent_full_cycles": float(r_ml["discharge_mwh"].sum() / cap),
+            "active_days": int((r_ml["discharge_mwh"] > 0).sum()),
+        }
+    total, naive_total, orc_total = daily["gain_eur"].sum(), daily["naive_gain_eur"].sum(), daily["oracle_gain_eur"].sum()
+    naive_net = float(naive["gain_eur"].sum() - naive["wear_eur"].sum())
     summary = {
-        "annual_gain_eur": float(daily["gain_eur"].sum()),
+        "dispatch_signal": choice,
+        "dispatch_signal_validation_sep_dec_2024_eur": val_scores,
+        "annual_gain_eur": float(total),
         "annual_gain_net_wear_eur": float(daily["gain_net_wear_eur"].sum()),
-        "oracle_annual_gain_eur": float(daily["oracle_gain_eur"].sum()),
-        "lp_relaxation_oracle_eur": float(daily["lp_relaxation_gain_eur"].sum()),
-        "oracle_capture_ratio_pct": float(100 * daily["gain_eur"].sum() / daily["oracle_gain_eur"].sum()),
-        "equivalent_full_cycles": float(daily["throughput_mwh"].sum() / ASSET.capacity_mwh),
+        "naive_dispatch_gain_eur": float(naive_total),
+        "p50_dispatch_gain_eur": p50_gain,
+        "naive_dispatch_gain_net_wear_eur": naive_net,
+        "ml_uplift_vs_naive_eur": float(total - naive_total),
+        "ml_uplift_vs_naive_net_wear_eur": float(daily["gain_net_wear_eur"].sum() - naive_net),
+        "naive_oracle_capture_pct": float(100 * naive_total / orc_total),
+        "oracle_annual_gain_eur": float(orc_total),
+        "lp_relaxation_oracle_eur": float(lp_gain),
+        "oracle_capture_ratio_pct": float(100 * total / orc_total),
+        "equivalent_full_cycles": float(daily["throughput_mwh"].sum() / cap),
         "positive_days": int((daily["gain_eur"] > 0).sum()),
-        "eur_per_mw_year": float(daily["gain_eur"].sum() / ASSET.power_mw),
+        "uplift_positive_days": int((daily["uplift_vs_naive_eur"] > 0).sum()),
+        "eur_per_mw_year": float(total / ASSET.power_mw),
+        "wear_sensitivity": wear_sens,
     }
     summary.update(bootstrap_summary(daily["gain_eur"].to_numpy()))
+    up = bootstrap_summary(daily["uplift_vs_naive_eur"].to_numpy())
+    summary["ml_uplift_bootstrap_ci95"] = up["bootstrap_ci95"]
     summary.update(var_cvar(daily["gain_eur"].to_numpy()))
     return pred, {"summary": summary, "daily": daily}
 
@@ -156,11 +237,14 @@ def run_pillar2(pred: pd.DataFrame, national_mean_mw: float, pi_base: float = 10
     tau = np.clip(c_u / (c_u + c_o), 0.15, 0.85)
     bid_dyn = interp_quantile(Q, tau)
     bid_p50 = alpha * pred["load_q50"].to_numpy()
+    bid_static = interp_quantile(Q, np.full(len(Q), float(np.mean(tau))))
     pen_p50 = realised_penalty(load, bid_p50, price, pi_base, asym)
     pen_dyn = realised_penalty(load, bid_dyn, price, pi_base, asym)
+    pen_static = realised_penalty(load, bid_static, price, pi_base, asym)
     dates = pred["delivery_date"].to_numpy()
-    daily = pd.DataFrame({"d": dates, "p50": pen_p50, "dyn": pen_dyn}).groupby("d").sum()
+    daily = pd.DataFrame({"d": dates, "p50": pen_p50, "dyn": pen_dyn, "static": pen_static}).groupby("d").sum()
     savings = daily["p50"] - daily["dyn"]
+    static_saving = float((daily["p50"] - daily["static"]).sum())
     out = {
         "scale_alpha": float(alpha),
         "annual_penalty_p50_eur": float(daily["p50"].sum()),
@@ -168,6 +252,9 @@ def run_pillar2(pred: pd.DataFrame, national_mean_mw: float, pi_base: float = 10
         "annual_saving_eur": float(savings.sum()),
         "saving_pct_of_penalty": float(100 * savings.sum() / daily["p50"].sum()),
         "mean_tau": float(np.mean(tau)),
+        "static_tau_saving_eur": static_saving,
+        "dynamic_regime_uplift_eur": float(savings.sum() - static_saving),
+        "dynamic_share_of_saving_pct": float(100 * (savings.sum() - static_saving) / savings.sum()) if savings.sum() else 0.0,
         "tau_share_above_median": float(np.mean(tau > 0.5)),
     }
     if with_bootstrap:
@@ -178,7 +265,8 @@ def run_pillar2(pred: pd.DataFrame, national_mean_mw: float, pi_base: float = 10
         out["cvar95_reduction_pct"] = float(100 * (1 - out["cvar95_daily_penalty_dynamic_eur"] / out["cvar95_daily_penalty_p50_eur"]))
         out.update({f"saving_{k}": v for k, v in var_cvar(savings.to_numpy()).items()})
     series = pd.Series(tau, index=pred.index, name="hedge_tau")
-    return series, {"summary": out, "daily": daily.assign(saving=savings), "bid_dyn": bid_dyn, "bid_p50": bid_p50}
+    return series, {"summary": out, "daily": daily.assign(saving=savings), "bid_dyn": bid_dyn, "bid_p50": bid_p50,
+                    "bid_static": bid_static}
 
 
 def sensitivity_matrix(pred: pd.DataFrame, national_mean_mw: float) -> dict:
@@ -192,13 +280,17 @@ def sensitivity_matrix(pred: pd.DataFrame, national_mean_mw: float) -> dict:
 
 # ============================================================================ risk statistics
 def block_bootstrap_annual(daily: np.ndarray, B: int = BOOTSTRAP_SAMPLES, block: int = 7, seed: int = SEED) -> np.ndarray:
-    """Moving-block bootstrap of the 365 daily P&L values -> distribution of the annual total."""
+    """Circular block bootstrap of the 365 daily P&L values -> distribution of the annual total.
+
+    Blocks wrap around the year end (index mod n), so the first and last days of the year are drawn
+    as often as any other day; a plain moving-block scheme under-samples them.
+    """
     rng = np.random.default_rng(seed)
     x = np.asarray(daily, dtype=float)
     n = len(x)
     n_blocks = int(np.ceil(n / block))
-    starts = rng.integers(0, n - block + 1, size=(B, n_blocks))
-    idx = (starts[:, :, None] + np.arange(block)[None, None, :]).reshape(B, -1)[:, :n]
+    starts = rng.integers(0, n, size=(B, n_blocks))
+    idx = ((starts[:, :, None] + np.arange(block)[None, None, :]) % n).reshape(B, -1)[:, :n]
     return x[idx].sum(axis=1)
 
 

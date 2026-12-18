@@ -56,7 +56,7 @@ def run_demand_engine(F: pd.DataFrame, clean: pd.DataFrame, cols: list[str], tun
     # ---------------- Optuna tuning of the flagship LightGBM (cached)
     if tuned is None:
         scale = float(1.35 * np.nanmedian(np.abs(r[folds[-1].train_idx] - np.nanmedian(r[folds[-1].train_idx]))))
-        tuned = tune_lgbm_optuna(F, cols, r, folds[-2:], n_trials=n_trials, scale=scale)
+        tuned = tune_lgbm_optuna(F, cols, r, folds[-3:], n_trials=n_trials, scale=scale)
     timings["optuna"] = time.time() - t0
 
     preds: dict[str, np.ndarray] = {
@@ -87,7 +87,7 @@ def run_demand_engine(F: pd.DataFrame, clean: pd.DataFrame, cols: list[str], tun
     preds["CatBoost_MAE"] = base + runs["cat"].preds
 
     # ---------------- convex ensemble weights on OOF CV
-    members = ["lgbm", "cat", "nn"]
+    members = ["ridge", "lgbm", "cat", "nn"]
     P_oof = np.column_stack([runs[k].preds[cv_mask] for k in members])
     w = convex_weights(P_oof, r[cv_mask], step=0.01)
     ens_r = np.column_stack([runs[k].preds for k in members]) @ w
@@ -130,7 +130,8 @@ def run_demand_engine(F: pd.DataFrame, clean: pd.DataFrame, cols: list[str], tun
         "M4_vs_Naive": diebold_mariano(preds["M4_Flagship_Ensemble_CQR"][te_mask] - y[te_mask], preds["B0_Seasonal_Naive"][te_mask] - y[te_mask]),
         "M4_vs_SplineRidge": diebold_mariano(preds["M4_Flagship_Ensemble_CQR"][te_mask] - y[te_mask], preds["M2_Econometric_Spline_Ridge"][te_mask] - y[te_mask]),
     }
-    metrics["ensemble_weights"] = {"Optuna_LGBM": float(w[0]), "CatBoost_MAE": float(w[1]), "24h_Net": float(w[2])}
+    metrics["ensemble_weights"] = {"Spline_Ridge": float(w[0]), "Optuna_LGBM": float(w[1]), "CatBoost_MAE": float(w[2]),
+                                   "24h_Net": float(w[3])}
     metrics["optuna"] = tuned
     metrics["features"] = {"n": len(cols), "n_no_tso": len(no_tso)}
 
@@ -155,4 +156,5 @@ def run_demand_engine(F: pd.DataFrame, clean: pd.DataFrame, cols: list[str], tun
     for j, tau in enumerate(QUANTILE_GRID):
         out[f"load_q{int(round(tau * 100)):02d}"] = Qcal[te_mask, j]
     return {"metrics": metrics, "predictions": out, "runs": runs, "weights": w, "cols": cols,
-            "segments": segs, "tuned": tuned, "oof_mask": cv_mask}
+            "segments": segs, "tuned": tuned, "oof_mask": cv_mask,
+            "members": members}

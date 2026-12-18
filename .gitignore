@@ -3,7 +3,10 @@
 .env.local
 
 # Internal planning & agent workspace files (not for GitHub / reviewers)
-PLAN_ARHITECTURAL_IMPLEMENTARE_PE_VALURI.md
+PLAN_*.md
+
+# Email-ready copies of the three deliverables (rebuilt by scripts/package_submission.py)
+submission_email_ready/
 .claude/
 *.log
 

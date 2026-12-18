@@ -157,5 +157,7 @@
   },
   "clean_rows": 61368,
   "duplicate_timestamps": 0,
-  "national_mean_load_mw": 55308.89
+  "national_mean_load_train_2019_2024_mw": 55568.25,
+  "national_mean_load_all_years_mw": 55308.89,
+  "national_mean_load_mw": 55568.25
 }

@@ -83,3 +83,30 @@ def test_no_secrets_in_repository_or_deliverables():
     assert scanned > 0
     if offenders:
         pytest.fail("Leaked secrets detected:\n" + "\n".join(offenders))
+
+
+def test_plans_and_submission_folder_are_gitignored():
+    gitignore = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert re.search(r"^PLAN_\*\.md\s*$", gitignore, flags=re.M)
+    assert re.search(r"^submission_email_ready/\s*$", gitignore, flags=re.M)
+
+
+def test_submission_folder_is_clean_and_self_contained():
+    folder = PROJECT_ROOT / "submission_email_ready"
+    if not folder.exists():
+        pytest.skip("run scripts/package_submission.py first")
+    names = sorted(p.name for p in folder.iterdir())
+    assert names == ["DE_LU_Energy_Forecasting.ipynb", "DE_LU_Energy_Forecasting_Presentation.pptx",
+                     "Energy_Trading_Desk_Simulator.html"]
+    secrets = _env_secret_values()
+    for path in folder.iterdir():
+        if path.suffix == ".pptx":
+            with zipfile.ZipFile(path) as zf:
+                text = "\n".join(zf.read(n).decode("utf-8", errors="ignore") for n in zf.namelist() if n.endswith((".xml", ".rels")))
+        else:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        assert not any(p.search(text) for p in KEY_PATTERNS), path.name
+        assert not any(s in text for s in secrets), path.name
+        assert not re.search(r"[A-Za-z]:\\\\?Users", text), f"{path.name} contains a local path"
+        if path.suffix == ".ipynb":
+            assert not re.search(r"^\s*(from src[ .]|import src\b)", text.replace("\\n", "\n"), flags=re.M), "notebook imports src"

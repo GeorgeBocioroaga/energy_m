@@ -104,14 +104,39 @@ def test_financial_pillars_bootstrap_positive():
     assert fin["pillar2_quantile_hedge"]["bootstrap_ci95"][0] > 0
 
 
+def test_circular_bootstrap_is_unbiased():
+    from src.decision_engine import block_bootstrap_annual
+
+    rng = np.random.default_rng(3)
+    daily = np.concatenate([rng.normal(10, 3, 358), np.full(7, 1.0)])  # low-value year-end week
+    dist = block_bootstrap_annual(daily)
+    assert abs(dist.mean() - daily.sum()) / daily.sum() < 0.005
+    _, m = _artifacts()
+    for key, total in (("pillar1_spot_arbitrage", "annual_gain_eur"), ("pillar2_quantile_hedge", "annual_saving_eur")):
+        s = m["financials"][key]
+        assert abs(s["bootstrap_mean"] - s[total]) / abs(s[total]) < 0.005
+
+
+def test_dispatch_and_alpha_reporting():
+    _, m = _artifacts()
+    p1, p2 = m["financials"]["pillar1_spot_arbitrage"], m["financials"]["pillar2_quantile_hedge"]
+    assert p1["annual_gain_eur"] >= p1["p50_dispatch_gain_eur"] - 1e-6          # Full AI >= Standard ML P50
+    assert p1["ml_uplift_vs_naive_eur"] == pytest.approx(p1["annual_gain_eur"] - p1["naive_dispatch_gain_eur"])
+    assert set(p1["wear_sensitivity"]) == {"0.5", "5", "10"}
+    cycles = [p1["wear_sensitivity"][k]["equivalent_full_cycles"] for k in ("0.5", "5", "10")]
+    assert cycles[0] >= cycles[1] >= cycles[2]                                  # more wear -> fewer cycles
+    assert p2["dynamic_regime_uplift_eur"] == pytest.approx(p2["annual_saving_eur"] - p2["static_tau_saving_eur"])
+
+
 # ----------------------------------------------------------------------------- Engine 4 (Gemini) contracts
 def _synthetic_packet():
     from src.gemini_advisor import BlockSummary, DayTradingContextPacket, MilpSchedule, ShapDriver
 
     blocks = [BlockSummary(block=b, load_p10_mw=900, load_p50_mw=1000, load_p90_mw=1100, price_p10_eur_mwh=-20,
                            price_p50_eur_mwh=40, price_p90_eur_mwh=90, max_prob_nonpositive_price=0.6,
-                           max_prob_spike_gt150=0.05, mean_hedge_tau=0.4, flex_net_mw=50.0)
-              for b in ["00-06", "06-10", "10-16", "16-21", "21-24"]]
+                           max_prob_spike_gt150=0.05, mean_hedge_tau=0.4, flex_net_mw=f)
+              # a physical block plan: charge through the solar block, discharge into the evening peak
+              for b, f in zip(["00-06", "06-10", "10-16", "16-21", "21-24"], [0.0, 0.0, 30.0, -35.0, 0.0])]
     return DayTradingContextPacket(
         delivery_date="2025-05-11", scenario="solar_negative_cliff", portfolio_mean_mw=1000, flex_power_mw=100,
         blocks=blocks, max_prob_negative_price=0.6, max_prob_scarcity_spike=0.05, srmc_gas_eur=80.0,
@@ -127,7 +152,7 @@ def test_deterministic_fallback_without_key_passes_guardrails():
     out = generate_briefing(_synthetic_packet(), key=None)
     assert out["mode"] == "deterministic_template"
     assert out["guardrail_audit"]["passed"]
-    assert "Deterministic Quant Template" in out["memo"]["headline"]
+    assert "Template" not in out["memo"]["headline"] and "GEMINI_API_KEY" not in json.dumps(out["memo"])
 
 
 def test_guardrails_reject_out_of_bounds_memo():
@@ -141,7 +166,7 @@ def test_guardrails_reject_out_of_bounds_memo():
     audit = verify_trading_memo_guardrails(memo, p)
     failed = {c["check"] for c in audit["checks"] if not c["passed"]}
     assert not audit["passed"]
-    assert {"limit_price_in_EPEX_[-500,4000]", "flex_dispatch_within_+-100MW", "quantile_tau_in_[0.10,0.90]"} <= failed
+    assert {"limit_price_in_EPEX_[-500,4000]", "flex_dispatch_within_power_limit", "quantile_tau_in_[0.10,0.90]"} <= failed
 
 
 def test_cached_briefings_pass_guardrails():
@@ -157,3 +182,162 @@ def test_cached_briefings_pass_guardrails():
             assert -500.0 <= o["limit_price_cap_eur_mwh"] <= 4000.0
             assert abs(o["flex_dispatch_mw"]) <= 100.0
             assert 0.10 <= o["recommended_quantile_tau"] <= 0.90
+
+
+def test_scarcity_cap_guardrail_and_desk_prose():
+    from src.gemini_advisor import (
+        BlockSummary, deterministic_memo, deterministic_risk_gate, verify_trading_memo_guardrails,
+    )
+
+    p = _synthetic_packet()
+    p.blocks[3] = BlockSummary(block="16-21", load_p10_mw=1200, load_p50_mw=1300, load_p90_mw=1400, price_p10_eur_mwh=150,
+                               price_p50_eur_mwh=230, price_p90_eur_mwh=322.12, max_prob_nonpositive_price=0.0,
+                               max_prob_spike_gt150=0.95, mean_hedge_tau=0.80, flex_net_mw=-35.0)
+    memo = deterministic_memo(p, deterministic_risk_gate(p))
+    order = next(o for o in memo.block_orders if o.block == "16-21")
+    assert order.action == "BUY_UPPER_QUANTILE" and order.limit_price_cap_eur_mwh == 4000.0
+    audit = verify_trading_memo_guardrails(memo, p)
+    assert audit["passed"], audit
+    bad = memo.model_dump()
+    bad["block_orders"][3]["limit_price_cap_eur_mwh"] = 322.12                   # the P90 curtailment trap
+    bad["executive_summary"] += " Regime opportunistic_flex with probability 0.9481."
+    failed = {c["check"] for c in verify_trading_memo_guardrails(bad, p)["checks"] if not c["passed"]}
+    assert {"no_scarcity_curtailment_trap", "no_snake_case_identifiers_in_prose", "no_raw_decimal_probabilities_in_prose"} <= failed
+
+
+# ----------------------------------------------------------------------------- Pass 2 regression tests
+def test_guardrails_reject_energy_infeasible_block_plan():
+    """F01: +100 MW in every block is within the power rating but would push SoC to ~775 MWh of a 400 MWh battery."""
+    from src.gemini_advisor import deterministic_memo, deterministic_risk_gate, energy_checks, verify_trading_memo_guardrails
+
+    p = _synthetic_packet()
+    memo = deterministic_memo(p, deterministic_risk_gate(p)).model_dump()
+    assert verify_trading_memo_guardrails(memo, p)["passed"]
+    for o in memo["block_orders"]:
+        o["flex_dispatch_mw"] = 100.0
+    audit = verify_trading_memo_guardrails(memo, p)
+    failed = {c["check"] for c in audit["checks"] if not c["passed"]}
+    assert not audit["passed"]
+    assert {"flex_state_of_charge_within_capacity", "flex_daily_energy_balance"} <= failed
+    assert "flex_dispatch_within_power_limit" not in failed  # the power limit alone could not catch it
+    # with the asset switched off, any non-zero dispatch breaks the power limit
+    assert not energy_checks([1.0, 0, 0, 0, 0], [6, 4, 6, 5, 3], 0.0)["flex_daily_energy_balance"][0]
+
+
+def test_milp_block_summaries_are_energy_feasible_every_day():
+    """F01: the block averages of the real 2025 MILP plans pass the energy checks on all 365 days (DST days included)."""
+    from src.gemini_advisor import BLOCKS, energy_checks
+
+    pred, _ = _artifacts()
+    for day, g in pred.groupby("delivery_date"):
+        flex, hours = [], []
+        for _, a, b in BLOCKS:
+            x = g[(g["hour_local"] >= a) & (g["hour_local"] < b)]
+            flex.append(round(float(x["bess_net_grid_mw"].mean()), 1))
+            hours.append(len(x))
+        assert all(ok for ok, _ in energy_checks(flex, hours, FLEX_POWER_MW).values()), (day, flex)
+
+
+def test_schema_rejects_unknown_action_and_non_finite_numbers():
+    """F03: enum and number parity with the browser validator."""
+    from src.gemini_advisor import deterministic_memo, deterministic_risk_gate, verify_trading_memo_guardrails
+
+    p = _synthetic_packet()
+    good = deterministic_memo(p, deterministic_risk_gate(p)).model_dump()
+    for field, value in [("action", "UNKNOWN"), ("block", "24-25"), ("volume_mw", float("nan")), ("rationale", "")]:
+        bad = json.loads(json.dumps(good, allow_nan=True))
+        bad["block_orders"][0][field] = value
+        audit = verify_trading_memo_guardrails(bad, p)
+        assert not audit["passed"] and audit["checks"][0]["check"] == "pydantic_schema_valid", field
+
+
+def test_cache_is_invalidated_when_the_packet_changes(tmp_path, monkeypatch):
+    """F06: a cached memo is served only for the identical packet and only while it still passes every guardrail."""
+    import src.gemini_advisor as ga
+
+    monkeypatch.setattr(ga, "GEMINI_CACHE_PATH", tmp_path / "briefings.json")
+    monkeypatch.setattr(ga, "load_api_key", lambda: None)   # never call the API from the test suite
+    p = _synthetic_packet()
+    first = ga.run_briefings({"day": p})
+    assert first["served_from"] == "deterministic_template"
+    assert first["briefings"]["day"]["packet_hash"] == ga.packet_hash(p)
+    assert ga.run_briefings({"day": p})["served_from"] == "verified_cache"
+
+    moved = p.model_copy(deep=True)       # same delivery date, much larger load in the night block
+    moved.blocks[0] = moved.blocks[0].model_copy(update={"load_p10_mw": 1900.0, "load_p50_mw": 2000.0, "load_p90_mw": 2100.0})
+    old_memo = first["briefings"]["day"]["memo"]
+    assert not ga.verify_trading_memo_guardrails(old_memo, moved)["passed"]     # the old memo is now invalid
+    again = ga.run_briefings({"day": moved})
+    assert again["served_from"] != "verified_cache"
+    assert again["briefings"]["day"]["packet_hash"] == ga.packet_hash(moved)
+    assert again["briefings"]["day"]["guardrail_audit"]["passed"]
+    assert again["briefings"]["day"]["memo"]["block_orders"][0]["volume_mw"] > 1500
+
+    cache = json.loads((tmp_path / "briefings.json").read_text(encoding="utf-8"))   # same hash, tampered memo
+    cache["briefings"]["day"]["memo"]["block_orders"][0]["limit_price_cap_eur_mwh"] = 9999.0
+    (tmp_path / "briefings.json").write_text(json.dumps(cache), encoding="utf-8")
+    healed = ga.run_briefings({"day": moved})
+    assert healed["served_from"] != "verified_cache" and healed["briefings"]["day"]["guardrail_audit"]["passed"]
+
+
+def test_portfolio_scaling_ignores_the_2025_holdout(raw_df, clean_and_report):
+    """F07: the 1,000 MW scaling factor uses 2019-2024 load only, so changing 2025 load leaves every 2025 bid unchanged."""
+    from src.decision_engine import run_pillar2
+    from src.preprocessing import sanitize
+
+    clean, rep = clean_and_report
+    pre = clean.loc[clean["ts_local"].dt.year < 2025, "load_actual_mw"].mean()
+    assert rep["national_mean_load_mw"] == pytest.approx(round(pre, 2))
+    assert rep["national_mean_load_mw"] == rep["national_mean_load_train_2019_2024_mw"] != rep["national_mean_load_all_years_mw"]
+    raw = raw_df.copy()
+    in_2025 = pd.to_datetime(raw["timestamp_utc"], utc=True).dt.tz_convert("Europe/Berlin").dt.year == 2025
+    raw.loc[in_2025, "load_actual_mw"] *= 1.5
+    _, rep2 = sanitize(raw, write_report=False)
+    assert rep2["national_mean_load_mw"] == rep["national_mean_load_mw"]
+    if PREDICTIONS_PATH.exists():
+        pred = pd.read_parquet(PREDICTIONS_PATH).sort_values("ts_utc").head(24 * 14).reset_index(drop=True)
+        a1 = run_pillar2(pred, rep["national_mean_load_mw"], with_bootstrap=False)[1]["summary"]["scale_alpha"]
+        a2 = run_pillar2(pred, rep2["national_mean_load_mw"], with_bootstrap=False)[1]["summary"]["scale_alpha"]
+        assert a1 == a2
+        assert a1 * pred["load_q50"].iloc[0] == a2 * pred["load_q50"].iloc[0]   # first January 2025 bid
+
+
+def test_reasoning_model_failover(monkeypatch):
+    """A busy primary (503) hands the memo to the fallback model; the memo is live, guardrailed and the log stays concise."""
+    import google.genai
+    import src.gemini_advisor as ga
+
+    p = _synthetic_packet()
+    good = ga.deterministic_memo(p, ga.deterministic_risk_gate(p)).model_dump_json()
+    calls = []
+
+    class Busy(Exception):
+        status_code = 503
+
+    class FakeClient:
+        def __init__(self, http_options=None):
+            self.interactions, self.decisions = self, self
+
+        def create(self, model, **kw):
+            calls.append(model)
+            if model == "gemini-decision-1":
+                raise Busy()
+            if model == "gemini-4-hydrogen":
+                raise Busy()
+            return type("R", (), {"output_text": good})()
+
+    monkeypatch.setattr(google.genai, "Client", FakeClient)
+    monkeypatch.setattr(ga, "RETRY_BACKOFF_S", 0.0)
+    ga._QUOTA_EXHAUSTED.clear()
+    out = ga.generate_briefing(p, key="test-key-not-real")
+    assert out["mode"] == "live_gemini" and out["reasoning_model_used"] == "gemini-3.5-flash-lite"
+    assert out["guardrail_audit"]["passed"]
+    assert out["failover_notes"] == ["gemini-4-hydrogen HTTP 503 (high demand), switched to gemini-3.5-flash-lite"]
+    assert not any(e.startswith("interactions") for e in out["api_errors"])
+    assert calls.count("gemini-4-hydrogen") == 1    # the primary gets one fast attempt, no retries
+
+    # every model busy -> rule-based memo, still guardrailed, with a short reason per model
+    monkeypatch.setattr(FakeClient, "create", lambda self, model, **kw: (_ for _ in ()).throw(Busy()))
+    out = ga.generate_briefing(p, key="test-key-not-real")
+    assert out["mode"] == "deterministic_template" and out["guardrail_audit"]["passed"]
+    assert any("gemini-3.5-flash-lite HTTP 503" in e for e in out["api_errors"])

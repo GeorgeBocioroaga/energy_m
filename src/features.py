@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import REPORTS_DIR, SEED
-from src.preprocessing import cutoff_rows, lookup_at_or_before_cutoff
+from src.preprocessing import cutoff_rows, cutoff_timestamp_local, lookup_at_or_before_cutoff
 
 META_COLS = ["ts_utc", "ts_local", "delivery_date", "hour_local"]
 TARGETS = {"load": "y_load", "price": "y_price"}
@@ -84,6 +84,14 @@ def _cutoff_table(df: pd.DataFrame) -> pd.DataFrame:
     tbl = tbl.loc[mask.values]
     tbl.index = pd.DatetimeIndex(df.loc[mask, "delivery_date"].values, name="cutoff_date")
     return tbl
+
+
+def forecast_horizon_hours(ts_utc: pd.Series, delivery_date: pd.Series) -> np.ndarray:
+    """Hours between the D-1 10:00 Europe/Berlin cutoff and each delivery hour, exact across DST changes."""
+    days = pd.to_datetime(delivery_date).dt.normalize()
+    cut = {d: cutoff_timestamp_local(d).tz_convert("UTC") for d in days.drop_duplicates()}
+    cut_utc = pd.to_datetime(days.map(cut), utc=True)
+    return ((pd.to_datetime(ts_utc, utc=True) - cut_utc).dt.total_seconds() / 3600.0).to_numpy()
 
 
 def _brueckentag(dates: pd.Series, hol: set) -> pd.Series:
@@ -214,7 +222,9 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     f["is_christmas_ny_period"] = ((md >= 1223) | (md <= 102)).astype(int)
     f["is_non_working_day"] = ((dow >= 5) | (f["is_de_holiday"] == 1) | (f["is_brueckentag"] == 1)).astype(int)
     f["post_nuclear_phaseout"] = df["post_nuclear_phaseout"]
-    f["forecast_horizon_h"] = 14 + h
+    # Exact elapsed time from the D-1 10:00 Europe/Berlin cutoff to the start of the delivery hour, measured in UTC
+    # (the two 02:00 hours of the October DST day are 16 h and 17 h ahead; 14 + local hour would give 16 h twice).
+    f["forecast_horizon_h"] = forecast_horizon_hours(df["ts_utc"], df["delivery_date"])
 
     feats = pd.DataFrame({k: np.asarray(v, dtype=float) for k, v in f.items()}, index=out.index)
     return pd.concat([out, feats], axis=1)

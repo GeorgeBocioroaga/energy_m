@@ -8,38 +8,61 @@ Call graph for one delivery day D (all inputs are pre-12:00 CET forecasts, never
    (choice / noul / score) with zero output tokens.
 3. ``gemini-4-hydrogen`` on ``v1`` (``client.interactions.create``) -- a JSON-schema constrained
    ``ProcurementAdvisoryMemo``.
-4. ``verify_trading_memo_guardrails`` -- deterministic EPEX / physical / numerical-fidelity audit.
+4. ``verify_trading_memo_guardrails`` -- deterministic EPEX / physical / numerical-fidelity checks.
 
 Dual mode: live API (key read only from the local ``.env``) with graceful, Pydantic-validated
-fallback to the verified cache or a deterministic quant template. The API key is never printed,
+fallback to the cached briefings or a rule-based desk memo. The API key is never printed,
 logged or persisted.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
+import time
 from datetime import datetime, timezone
 from typing import Literal
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.config import (
-    EPEX_MAX_PRICE, EPEX_MIN_PRICE, FLEX_POWER_MW, GEMINI_CACHE_PATH, GEMINI_DECISION_MODEL,
-    GEMINI_REASONING_MODEL, PROJECT_ROOT,
+    EPEX_MAX_PRICE, EPEX_MIN_PRICE, FLEX_CAPACITY_MWH, FLEX_INITIAL_SOC_MWH, FLEX_POWER_MW, FLEX_ROUNDTRIP_EFF,
+    GEMINI_CACHE_PATH, GEMINI_DECISION_MODEL, GEMINI_REASONING_MODEL, GEMINI_REASONING_MODELS, PORTFOLIO_MEAN_MW,
+    PROJECT_ROOT,
 )
+from src.labels import label
 
 LOGGER = logging.getLogger(__name__)
-TEMPLATE_TAG = "[Deterministic Quant Template — Add GEMINI_API_KEY for Live LLM Synthesis]"
+SCARCITY_SPIKE_PROB = 0.30       # P(price > 150) above which firm load is bought price-independently
+CURTAILMENT_GUARD_PROB = 0.50     # guardrail: such blocks must carry a cap >= SCARCITY_MIN_CAP
+SCARCITY_MIN_CAP = 1500.0
+FIRM_LOAD_MIN_CAP = 500.0
+REGIME_NAMES = {"standard_execution": "Standard Execution", "defensive_hedge": "Defensive Hedge",
+                "opportunistic_flex": "Opportunistic Flex", "scarcity_protocol": "Scarcity Protocol"}
+SNAKE_CASE = r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b"
+RAW_PROBABILITY = r"(?<![\d.])0\.\d{3,}\b"
 BLOCKS = [("00-06", 0, 6), ("06-10", 6, 10), ("10-16", 10, 16), ("16-21", 16, 21), ("21-24", 21, 24)]
+BLOCK_HOURS = {name: b - a for name, a, b in BLOCKS}
+# Asset physics, all relative to the power rating P: capacity 4P MWh, start and end-of-day SoC 2P MWh.
+STORAGE_HOURS = FLEX_CAPACITY_MWH / FLEX_POWER_MW
+START_SOC_HOURS = FLEX_INITIAL_SOC_MWH / FLEX_POWER_MW
+ETA = float(np.sqrt(FLEX_ROUNDTRIP_EFF))
+# Block averages hide the hourly MILP profile (a block may discharge two hours, then charge four), so the
+# energy path built from them is an approximation: allow 10% of capacity on the SoC bounds and 15% on the
+# end-of-day balance. A schedule that charges flat out all day still overshoots by several times that.
+SOC_AGGREGATION_TOL = 0.10
+DAILY_BALANCE_TOL = 0.15
 REGIMES = ["standard_execution", "defensive_hedge", "opportunistic_flex", "scarcity_protocol"]
 
 
 # ============================================================================ schemas
 class BlockSummary(BaseModel):
     block: str
+    hours: int = Field(default=0, description="Delivery hours in the block (23/25-hour days change the night block)")
     load_p10_mw: float
     load_p50_mw: float
     load_p90_mw: float
@@ -49,7 +72,8 @@ class BlockSummary(BaseModel):
     max_prob_nonpositive_price: float
     max_prob_spike_gt150: float
     mean_hedge_tau: float
-    flex_net_mw: float = Field(description="MILP schedule, + = charge / consume, - = discharge")
+    flex_net_mw: float = Field(description="Block-average net dispatch of the MILP schedule in MW (a summary: hourly "
+                                           "execution follows the MILP plan), + = charge / consume, - = discharge")
 
 
 class ShapDriver(BaseModel):
@@ -60,7 +84,7 @@ class ShapDriver(BaseModel):
 class MilpSchedule(BaseModel):
     charge_hours: list[int]
     discharge_hours: list[int]
-    expected_gain_eur: float = Field(description="Gain on the risk-adjusted forecast price (ex ante)")
+    expected_gain_eur: int = Field(description="Value of the plan on the forecast dispatch signal (ex ante), whole euros")
 
 
 class DayTradingContextPacket(BaseModel):
@@ -82,13 +106,16 @@ class DayTradingContextPacket(BaseModel):
 
 
 class BlockOrder(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     block: Literal["00-06", "06-10", "10-16", "16-21", "21-24"]
     action: Literal["BUY_BASE", "BUY_UPPER_QUANTILE", "REDUCE_TO_LOWER_QUANTILE", "HOLD_MEDIAN"]
     volume_mw: float
     recommended_quantile_tau: float
     limit_price_cap_eur_mwh: float
-    flex_dispatch_mw: float = Field(description="+ = charge / consume, - = discharge (MW)")
-    rationale: str
+    flex_dispatch_mw: float = Field(description="Block-average net flex dispatch in MW, + = charge / consume, - = discharge; "
+                                                "a summary, hourly execution follows the MILP schedule")
+    rationale: str = Field(min_length=1)
 
 
 class ProcurementAdvisoryMemo(BaseModel):
@@ -129,8 +156,6 @@ def _sanitize(msg: str, key: str | None) -> str:
     msg = str(msg)
     if key:
         msg = msg.replace(key, "***")
-    import re
-
     msg = re.sub(r"AIza[0-9A-Za-z\-_]{20,}", "***", msg)
     msg = re.sub(r"AQ\.[0-9A-Za-z\-_]{20,}", "***", msg)
     return msg[:300]
@@ -146,6 +171,7 @@ def build_context_packet(day_pred: pd.DataFrame, day_feats: pd.DataFrame, shap_t
         x = d[m]
         blocks.append(BlockSummary(
             block=name,
+            hours=int(len(x)),
             load_p10_mw=round(float(alpha * x["load_q10"].mean()), 1),
             load_p50_mw=round(float(alpha * x["load_q50"].mean()), 1),
             load_p90_mw=round(float(alpha * x["load_q90"].mean()), 1),
@@ -158,11 +184,11 @@ def build_context_packet(day_pred: pd.DataFrame, day_feats: pd.DataFrame, shap_t
             flex_net_mw=round(float(x["bess_net_grid_mw"].mean()), 1),
         ))
     f = day_feats
-    exp_gain = float(np.sum((d["bess_discharge_mw"] - d["bess_charge_mw"]) * d["price_risk_adjusted"]))
+    exp_gain = float(np.sum((d["bess_discharge_mw"] - d["bess_charge_mw"]) * d["price_dispatch_signal"]))
     return DayTradingContextPacket(
         delivery_date=str(pd.Timestamp(d["delivery_date"].iloc[0]).date()),
         scenario=scenario,
-        portfolio_mean_mw=1000.0,
+        portfolio_mean_mw=float(PORTFOLIO_MEAN_MW),
         flex_power_mw=FLEX_POWER_MW,
         blocks=blocks,
         max_prob_negative_price=round(float(d["prob_price_nonpositive"].max()), 3),
@@ -177,12 +203,17 @@ def build_context_packet(day_pred: pd.DataFrame, day_feats: pd.DataFrame, shap_t
         milp=MilpSchedule(
             charge_hours=[int(h) for h in d.loc[d["bess_charge_mw"] > 1e-3, "hour_local"]],
             discharge_hours=[int(h) for h in d.loc[d["bess_discharge_mw"] > 1e-3, "hour_local"]],
-            expected_gain_eur=round(exp_gain, 0),
+            expected_gain_eur=int(round(exp_gain)),
         ),
     )
 
 
 # ============================================================================ deterministic quant fallbacks
+def pretty_feature(name: str) -> str:
+    """Desk-readable name of a model feature."""
+    return label(name)
+
+
 def deterministic_risk_gate(p: DayTradingContextPacket) -> RiskGate:
     pn, ps = p.max_prob_negative_price, p.max_prob_scarcity_spike
     spread = max(b.price_p90_eur_mwh - b.price_p10_eur_mwh for b in p.blocks)
@@ -215,7 +246,29 @@ def _regime_label(p: DayTradingContextPacket) -> str:
     return "normal"
 
 
+def firm_load_cap(action: str, b: BlockSummary, scarcity_day: bool) -> float:
+    """EPEX limit price for the firm-load buy order of one block.
+
+    A supplier's inelastic load must clear: in scarcity blocks the hedge goes in at the technical ceiling
+    (4,000 EUR/MWh, a price-independent bid), otherwise the cap is kept far above the price distribution
+    (max(1.5 x P90, 500 EUR/MWh)) so a missed forecast never leaves the book short at reBAP.
+    """
+    if action == "BUY_UPPER_QUANTILE" and (b.max_prob_spike_gt150 >= SCARCITY_SPIKE_PROB or scarcity_day):
+        return float(EPEX_MAX_PRICE)
+    return float(np.clip(max(1.5 * b.price_p90_eur_mwh, FIRM_LOAD_MIN_CAP), EPEX_MIN_PRICE, EPEX_MAX_PRICE))
+
+
+def _pct(x: float) -> str:
+    """Probability as desk prose: 'under 1%' / 'over 99%' rather than a spurious 0% or 100%."""
+    if x < 0.005:
+        return "under 1%"
+    if x > 0.995:
+        return "over 99%"
+    return f"{x:.0%}"
+
+
 def deterministic_memo(p: DayTradingContextPacket, gate: RiskGate) -> ProcurementAdvisoryMemo:
+    scarcity_day = gate.desk_execution_regime == "scarcity_protocol"
     orders = []
     for b in p.blocks:
         tau = float(np.clip(b.mean_hedge_tau, 0.10, 0.90))
@@ -225,44 +278,73 @@ def deterministic_memo(p: DayTradingContextPacket, gate: RiskGate) -> Procuremen
             action, vol = "REDUCE_TO_LOWER_QUANTILE", b.load_p50_mw - (0.5 - tau) / 0.4 * (b.load_p50_mw - b.load_p10_mw)
         else:
             action, vol = "HOLD_MEDIAN", b.load_p50_mw
-        cap = float(np.clip(max(b.price_p90_eur_mwh * 1.25, b.price_p90_eur_mwh + 25.0), EPEX_MIN_PRICE, EPEX_MAX_PRICE))
+        cap = firm_load_cap(action, b, scarcity_day)
+        why_cap = ("bid at the EPEX ceiling so the hedge cannot be curtailed" if cap >= EPEX_MAX_PRICE
+                   else f"cap EUR {cap:,.0f}/MWh, well above P90")
         orders.append(BlockOrder(
             block=b.block, action=action, volume_mw=round(vol, 1), recommended_quantile_tau=round(tau, 2),
-            limit_price_cap_eur_mwh=round(cap, 1), flex_dispatch_mw=round(float(np.clip(b.flex_net_mw, -FLEX_POWER_MW, FLEX_POWER_MW)), 1),
-            rationale=(f"P50 {b.price_p50_eur_mwh:.1f} EUR/MWh (P10 {b.price_p10_eur_mwh:.1f} / P90 {b.price_p90_eur_mwh:.1f}); "
-                       f"P(<=0) {b.max_prob_nonpositive_price:.0%}, P(>150) {b.max_prob_spike_gt150:.0%}; newsvendor tau {tau:.2f}."),
+            limit_price_cap_eur_mwh=round(cap, 1), flex_dispatch_mw=round(float(np.clip(b.flex_net_mw, -p.flex_power_mw, p.flex_power_mw)), 1),
+            rationale=(f"Price P50 EUR {b.price_p50_eur_mwh:,.0f}/MWh (P10 {b.price_p10_eur_mwh:,.0f}, P90 {b.price_p90_eur_mwh:,.0f}); "
+                       f"{b.max_prob_nonpositive_price:.0%} chance of a non-positive price, {b.max_prob_spike_gt150:.0%} chance above "
+                       f"EUR 150; buy at the {tau:.0%} load quantile, {why_cap}."),
         ))
     cheapest = min(p.blocks, key=lambda b: b.price_p50_eur_mwh)
     dearest = max(p.blocks, key=lambda b: b.price_p50_eur_mwh)
-    drivers = ", ".join(f"{d.feature} ({d.contribution_eur_mwh:+.1f})" for d in p.top_shap_drivers[:3])
+    drivers = ", ".join(f"{pretty_feature(d.feature)} ({d.contribution_eur_mwh:+.0f} EUR/MWh)" for d in p.top_shap_drivers[:3])
+    regime = REGIME_NAMES.get(gate.desk_execution_regime, gate.desk_execution_regime)
+    hours = lambda hs: ", ".join(f"{h:02d}h" for h in hs) or "none"  # noqa: E731
     return ProcurementAdvisoryMemo(
-        headline=f"{TEMPLATE_TAG} {p.delivery_date}: {gate.desk_execution_regime.replace('_', ' ')} — "
-                 f"shift flex into {cheapest.block}, discharge into {dearest.block}.",
+        headline=f"{p.delivery_date}: {regime} — charge flex in the {cheapest.block} block, discharge into {dearest.block}.",
         market_regime=_regime_label(p),
         risk_level=int(round(gate.tail_risk_severity)),
         executive_summary=(
-            f"Residual load spans {p.residual_load_min_gw:.1f}-{p.residual_load_max_gw:.1f} GW with solar peaking at "
-            f"{p.solar_peak_gw:.1f} GW and mean wind {p.wind_mean_gw:.1f} GW. Max P(price<=0) {p.max_prob_negative_price:.0%}, "
-            f"max P(price>150) {p.max_prob_scarcity_spike:.0%}. The HiGHS MILP charges in hours {p.milp.charge_hours} and "
-            f"discharges in hours {p.milp.discharge_hours} (ex-ante value {p.milp.expected_gain_eur:,.0f} EUR). "
-            f"Top SHAP drivers: {drivers}."
+            f"Residual load runs from {p.residual_load_min_gw:.1f} to {p.residual_load_max_gw:.1f} GW, with solar peaking at "
+            f"{p.solar_peak_gw:.1f} GW and wind averaging {p.wind_mean_gw:.1f} GW. At its peak hour the model puts the chance of "
+            f"a non-positive price at {_pct(p.max_prob_negative_price)} and of a print above EUR 150/MWh at "
+            f"{_pct(p.max_prob_scarcity_spike)}. The battery charges at {hours(p.milp.charge_hours)} and discharges at "
+            f"{hours(p.milp.discharge_hours)} (expected value EUR {p.milp.expected_gain_eur:,.0f}). Main price drivers: {drivers}."
         ),
         block_orders=orders,
-        hedging_instruction=(f"Bid each block at its conformal newsvendor quantile; cap limit prices at the "
-                             f"calibrated P90 plus a 25% buffer; SRMC gas reference {p.srmc_gas_eur:.1f} EUR/MWh."),
+        hedging_instruction=(f"Buy each block at its newsvendor load quantile. Firm load is never left to clear at a low cap: "
+                             f"scarcity blocks go in at the EUR 4,000/MWh ceiling, all others at max(1.5 x P90, EUR 500). "
+                             f"Gas SRMC reference EUR {p.srmc_gas_eur:,.1f}/MWh."),
         key_risks=[
-            f"Forecast-error tail: P10-P90 price spread up to {max(b.price_p90_eur_mwh - b.price_p10_eur_mwh for b in p.blocks):.0f} EUR/MWh.",
-            "Renewable forecast miss vs. TSO day-ahead (wind/solar) shifting the residual-load merit order.",
-            "Imbalance exposure if realised load breaches the P10-P90 conformal band.",
+            f"Price uncertainty: the P10-P90 spread reaches EUR {max(b.price_p90_eur_mwh - b.price_p10_eur_mwh for b in p.blocks):,.0f}/MWh.",
+            "A wind or solar miss against the TSO day-ahead forecast moves residual load along the merit order.",
+            "Imbalance exposure if realised load leaves the P10-P90 conformal band.",
         ],
-        cited_figures=[f"srmc_gas_eur={p.srmc_gas_eur}", f"max_prob_negative_price={p.max_prob_negative_price}",
-                       f"max_prob_scarcity_spike={p.max_prob_scarcity_spike}", f"milp_expected_gain_eur={p.milp.expected_gain_eur}"],
+        cited_figures=[f"Gas SRMC EUR {p.srmc_gas_eur:,.1f}/MWh", f"Peak chance of a non-positive price {_pct(p.max_prob_negative_price)}",
+                       f"Peak chance of a print above EUR 150/MWh {_pct(p.max_prob_scarcity_spike)}", f"Battery plan value EUR {p.milp.expected_gain_eur:,.0f}"],
     )
 
 
 # ============================================================================ guardrails
+def block_soc_path(flex_mw: list[float], hours: list[int], flex_limit: float) -> list[float]:
+    """State of charge (MWh) at the end of each block if every block's average dispatch were held flat."""
+    soc, path = START_SOC_HOURS * flex_limit, []
+    for f, h in zip(flex_mw, hours):
+        soc += (f * ETA if f > 0 else f / ETA) * h
+        path.append(soc)
+    return path
+
+
+def energy_checks(flex_mw: list[float], hours: list[int], flex_limit: float) -> dict[str, tuple[bool, str]]:
+    """Energy feasibility of block-level flex dispatch: SoC stays in [0, E] and the day ends near the start level."""
+    cap, s0 = STORAGE_HOURS * flex_limit, START_SOC_HOURS * flex_limit
+    path = block_soc_path(flex_mw, hours, flex_limit)
+    lo, hi = min(path, default=s0), max(path, default=s0)
+    tol = SOC_AGGREGATION_TOL * cap
+    soc_ok = lo >= -tol - 1e-9 and hi <= cap + tol + 1e-9
+    end = path[-1] if path else s0
+    bal_ok = abs(end - s0) <= DAILY_BALANCE_TOL * cap + 1e-9
+    return {
+        "flex_state_of_charge_within_capacity": (soc_ok, f"block SoC path {round(lo):,}..{round(hi):,} MWh vs capacity {round(cap):,} MWh"),
+        "flex_daily_energy_balance": (bal_ok, f"end of day {round(end):,} MWh vs start {round(s0):,} MWh"),
+    }
+
+
 def verify_trading_memo_guardrails(memo: dict | ProcurementAdvisoryMemo, packet: DayTradingContextPacket) -> dict:
-    """Deterministic audit of an AI memo against EPEX limits, asset physics and the input packet."""
+    """Deterministic check of an AI memo against EPEX limits, asset physics and the input packet."""
     checks: list[dict] = []
 
     def add(name, ok, detail=""):
@@ -275,9 +357,18 @@ def verify_trading_memo_guardrails(memo: dict | ProcurementAdvisoryMemo, packet:
         add("pydantic_schema_valid", False, str(exc)[:200])
         return {"passed": False, "checks": checks}
     blocks = {b.block: b for b in packet.blocks}
+    limit = float(packet.flex_power_mw)
     add("all_five_blocks_present", sorted(o.block for o in m.block_orders) == sorted(blocks), f"{len(m.block_orders)} orders")
     add("quantile_tau_in_[0.10,0.90]", all(0.10 <= o.recommended_quantile_tau <= 0.90 for o in m.block_orders))
-    add("flex_dispatch_within_+-100MW", all(abs(o.flex_dispatch_mw) <= FLEX_POWER_MW + 1e-9 for o in m.block_orders))
+    add("flex_dispatch_within_power_limit", all(abs(o.flex_dispatch_mw) <= limit + 1e-9 for o in m.block_orders), f"limit +-{limit:,.0f} MW")
+    order_flex = {o.block: o.flex_dispatch_mw for o in m.block_orders}
+    names = [name for name, _, _ in BLOCKS if name in blocks]
+    hours = [blocks[n].hours or BLOCK_HOURS[n] for n in names]
+    for check, (ok, detail) in energy_checks([order_flex.get(n, 0.0) for n in names], hours, limit).items():
+        add(check, ok, detail)
+    drift = [o.block for o in m.block_orders if o.block in blocks
+             and abs(o.flex_dispatch_mw - blocks[o.block].flex_net_mw) > max(15.0, 0.25 * limit)]
+    add("flex_consistent_with_milp_schedule", not drift, f"blocks off the MILP plan: {drift}" if drift else "")
     add("limit_price_in_EPEX_[-500,4000]", all(EPEX_MIN_PRICE <= o.limit_price_cap_eur_mwh <= EPEX_MAX_PRICE for o in m.block_orders))
     vol_ok, cap_ok = True, True
     for o in m.block_orders:
@@ -289,12 +380,22 @@ def verify_trading_memo_guardrails(memo: dict | ProcurementAdvisoryMemo, packet:
         cap_ok &= o.limit_price_cap_eur_mwh >= b.price_p10_eur_mwh
     add("volume_within_conformal_band_+-15%", vol_ok)
     add("limit_cap_above_block_P10", cap_ok)
+    traps = [o.block for o in m.block_orders if o.block in blocks and o.action == "BUY_UPPER_QUANTILE"
+             and blocks[o.block].max_prob_spike_gt150 >= CURTAILMENT_GUARD_PROB and o.limit_price_cap_eur_mwh < SCARCITY_MIN_CAP]
+    add("no_scarcity_curtailment_trap", not traps,
+        f"scarcity hedge capped below EUR {SCARCITY_MIN_CAP:,.0f} in {traps}" if traps else "")
+    prose = [m.headline, m.executive_summary, m.hedging_instruction, *m.key_risks, *m.cited_figures,
+             *(o.rationale for o in m.block_orders)]
+    snake = sorted({t for txt in prose for t in re.findall(SNAKE_CASE, txt)})
+    raw_p = sorted({t for txt in prose for t in re.findall(RAW_PROBABILITY, txt)})
+    add("no_snake_case_identifiers_in_prose", not snake, ", ".join(snake[:5]))
+    add("no_raw_decimal_probabilities_in_prose", not raw_p, ", ".join(raw_p[:5]))
     add("risk_level_in_[0,3]", 0 <= m.risk_level <= 3)
     return {"passed": all(c["passed"] for c in checks), "checks": checks}
 
 
 # ============================================================================ live Gemini 4 calls
-DECISION_QUESTIONS = {
+DECISION_QUESTIONS_TEMPLATE = {
     "desk_execution_regime": {
         "type": "choice",
         "instructions": "Given the day-ahead trading context packet (CQR quantiles, extreme-regime probabilities, "
@@ -308,32 +409,69 @@ DECISION_QUESTIONS = {
     },
     "trigger_industrial_load_shift": {
         "type": "noul",
-        "instructions": "Should the desk activate the industrial demand-response load shift (up to 100 MW) for this day?",
+        "instructions": "Should the desk activate the industrial demand-response load shift (up to {power} MW) for this day?",
         "criteria": {"true_description": "Expected spread or extreme-regime probability justifies activation.",
                      "false_description": "Spread too small to justify activation costs."},
     },
     "tail_risk_severity": {
         "type": "score",
-        "instructions": "Rate the tail-risk severity of this delivery day for a 1,000 MW supplier.",
+        "instructions": "Rate the tail-risk severity of this delivery day for a {portfolio} MW supplier.",
         "criteria": ["benign", "elevated", "high", "extreme"],
     },
 }
 
-SYSTEM_INSTRUCTION = (
-    "You are the Chief Procurement Strategist of a 1,000 MW German power supplier with a +-100 MW / 400 MWh "
-    "flexible asset. Use ONLY the numbers in the context packet; never invent data. Return one order per block "
-    "(00-06, 06-10, 10-16, 16-21, 21-24). Volumes must lie inside the block's P10-P90 conformal load band, the "
-    "recommended quantile tau must lie in [0.10, 0.90], flex_dispatch_mw in [-100, 100] (+ = charge) consistent "
-    "with the MILP schedule, and limit price caps inside the EPEX SPOT range [-500, 4000] EUR/MWh. "
-    "Write in concise, executive consulting-grade English."
+SYSTEM_INSTRUCTION_TEMPLATE = (
+    "You are the Head of Power Trading of a {portfolio} MW German supplier with a +-{power} MW / {capacity} MWh flexible asset, "
+    "drafting the morning desk note before the 12:00 CET EPEX SPOT day-ahead auction. Use ONLY the numbers in the "
+    "context packet; never invent data. Return one order per block (00-06, 06-10, 10-16, 16-21, 21-24). Volumes must "
+    "lie inside the block's P10-P90 conformal load band, the recommended quantile tau in [0.10, 0.90], and "
+    "flex_dispatch_mw in [-{power}, {power}] (+ = charge) consistent with the MILP schedule. flex_dispatch_mw is the "
+    "block-average net dispatch, a summary only: hourly execution follows the MILP plan, and the block averages must "
+    "keep the state of charge between 0 and {capacity} MWh and bring it back to the start level by the end of the day.\n"
+    "Limit prices follow EPEX practice for a supplier's firm (inelastic) load: the buy order must clear, so never cap "
+    "it near the forecast. In any block with BUY_UPPER_QUANTILE and P(price > 150) >= 30%, or on a Scarcity Protocol "
+    "day, set limit_price_cap_eur_mwh to the technical ceiling 4000 EUR/MWh (a price-independent bid); a cap at P90 "
+    "would be curtailed exactly when the hedge is needed. In all other blocks use at least max(1.5 x P90, 500) EUR/MWh. "
+    "Caps must stay inside [-500, 4000] EUR/MWh.\n"
+    "Write like a human Head of Power Trading drafting a concise morning desk note. NEVER output raw snake_case "
+    "variable names (write 'Opportunistic Flex', 'Scarcity Protocol', 'residual load forecast', '7-day price anchor', "
+    "never opportunistic_flex or residual_load_forecast_mw), format probabilities as clean percentages (e.g. '95%', "
+    "not '0.9481') and EUR figures in whole euros with thousand separators (e.g. 'EUR 63,200', not '63199.0 EUR' or "
+    "'EUR 63,199.0').\n"
+    "In executive_summary, spell out the battery plan with its delivery hours: list every consecutive run of hours in "
+    "milp.charge_hours and in milp.discharge_hours as a range (hours 2, 3, 4 become '02-04h'; a single hour 6 becomes "
+    "'06h'), without dropping or adding any hour, and say why those hours, using the block prices and probabilities."
 )
 
 
-def _call_decisions(packet_json: str, key: str) -> RiskGate:
+def _fill(template: str, portfolio_mw: float, power_mw: float) -> str:
+    return (template.replace("{portfolio}", f"{portfolio_mw:,.0f}").replace("{power}", f"{power_mw:,.0f}")
+            .replace("{capacity}", f"{STORAGE_HOURS * power_mw:,.0f}"))
+
+
+def system_instruction(portfolio_mw: float = PORTFOLIO_MEAN_MW, power_mw: float = FLEX_POWER_MW) -> str:
+    """Desk-note instruction for the asset and book actually described by the packet."""
+    return _fill(SYSTEM_INSTRUCTION_TEMPLATE, portfolio_mw, power_mw)
+
+
+def decision_questions(portfolio_mw: float = PORTFOLIO_MEAN_MW, power_mw: float = FLEX_POWER_MW) -> dict:
+    return json.loads(_fill(json.dumps(DECISION_QUESTIONS_TEMPLATE), portfolio_mw, power_mw))
+
+
+SYSTEM_INSTRUCTION = system_instruction()
+DECISION_QUESTIONS = decision_questions()
+
+
+# Every call is bounded: a dropped connection must degrade to the fallback, never hang the daily run.
+HTTP_OPTIONS = {"timeout": 90_000, "retry_options": {"attempts": 1}}
+
+
+def _call_decisions(packet: DayTradingContextPacket, key: str) -> RiskGate:
     from google import genai
 
-    client_beta = genai.Client(http_options={"api_version": "v1beta"})
-    resp = client_beta.decisions.create(model=GEMINI_DECISION_MODEL, input=packet_json, questions=DECISION_QUESTIONS)
+    client_beta = genai.Client(http_options={"api_version": "v1beta", **HTTP_OPTIONS})
+    resp = client_beta.decisions.create(model=GEMINI_DECISION_MODEL, input=packet.model_dump_json(),
+                                        questions=decision_questions(packet.portfolio_mean_mw, packet.flex_power_mw))
     ans = resp.answers or {}
     reg, shift, sev = ans["desk_execution_regime"], ans["trigger_industrial_load_shift"], ans["tail_risk_severity"]
     return RiskGate(
@@ -345,38 +483,108 @@ def _call_decisions(packet_json: str, key: str) -> RiskGate:
     )
 
 
-def _call_hydrogen(packet_json: str, gate: RiskGate) -> ProcurementAdvisoryMemo:
+def gate_prose(gate: RiskGate) -> str:
+    """The risk gate as the desk would say it: regime names and whole percentages, no identifiers or raw decimals."""
+    probs = ", ".join(f"{REGIME_NAMES.get(r, r)} {p:.0%}" for r, p in sorted(gate.desk_execution_probabilities.items(),
+                                                                       key=lambda kv: -kv[1]))
+    return (f"desk execution regime {REGIME_NAMES.get(gate.desk_execution_regime, gate.desk_execution_regime)} "
+            f"(regime odds: {probs or 'n/a'}); industrial load-shift trigger {gate.trigger_industrial_load_shift:.0%}; "
+            f"tail-risk severity {gate.tail_risk_severity:.1f} on a 0-3 scale.")
+
+
+RETRY_BACKOFF_S = 4.0
+FEEDBACK_ROUNDS = 2
+_QUOTA_EXHAUSTED: set[str] = set()   # models that returned 429 in this process are skipped for the rest of the run
+
+
+def _failure_reason(exc: Exception) -> str:
+    """Short, key-free reason for a failed model call (for the briefing log, not a stack trace)."""
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    name = type(exc).__name__
+    if "Timeout" in name:
+        return "timed out"
+    if code in (429, "429") or "RateLimit" in name:
+        return "HTTP 429 (quota or rate limit)"
+    if code in (503, "503"):
+        return "HTTP 503 (high demand)"
+    if isinstance(code, int):
+        return f"HTTP {code}"
+    if isinstance(exc, ValidationError):
+        return "reply did not match the memo schema"
+    return name
+
+
+def _call_reasoning(packet: DayTradingContextPacket, gate: RiskGate, feedback: str = "",
+                    models=GEMINI_REASONING_MODELS) -> tuple[ProcurementAdvisoryMemo, str, list[str]]:
+    """Write the memo with the first reasoning model that answers; returns (memo, model used, failover notes)."""
     from google import genai
 
-    client = genai.Client()
-    prompt = (f"RISK GATE (calibrated): {gate.model_dump_json()}\n\nDAY TRADING CONTEXT PACKET:\n{packet_json}\n\n"
+    prompt = (f"RISK GATE (calibrated): {gate_prose(gate)}\n\nDAY TRADING CONTEXT PACKET:\n{packet.model_dump_json()}\n\n"
               "Produce the ProcurementAdvisoryMemo JSON.")
-    resp = client.interactions.create(
-        model=GEMINI_REASONING_MODEL,
-        store=False,
-        system_instruction=SYSTEM_INSTRUCTION,
-        input=prompt,
-        response_format={"type": "text", "mime_type": "application/json",
-                         "schema": ProcurementAdvisoryMemo.model_json_schema()},
-    )
-    return ProcurementAdvisoryMemo.model_validate_json(resp.output_text)
+    if feedback:
+        prompt += f"\n\nYour previous draft failed these desk checks; fix them: {feedback}"
+    notes: list[str] = []
+    for i, (model, timeout_ms, attempts) in enumerate(models):
+        if model in _QUOTA_EXHAUSTED and i + 1 < len(models):
+            notes.append(f"{model} HTTP 429 earlier in this run, switched to {models[i + 1][0]}")
+            continue
+        client = genai.Client(http_options={"timeout": timeout_ms, "retry_options": {"attempts": 1}})
+        for attempt in range(attempts):
+            try:
+                resp = client.interactions.create(
+                    model=model,
+                    store=False,
+                    system_instruction=system_instruction(packet.portfolio_mean_mw, packet.flex_power_mw),
+                    input=prompt,
+                    response_format={"type": "text", "mime_type": "application/json",
+                                     "schema": ProcurementAdvisoryMemo.model_json_schema()},
+                )
+                return ProcurementAdvisoryMemo.model_validate_json(resp.output_text), model, notes
+            except Exception as exc:  # 429 / 503 / timeout / bad JSON -> retry or next model
+                reason = _failure_reason(exc)
+                if reason.startswith("HTTP 429"):
+                    _QUOTA_EXHAUSTED.add(model)
+                transient = reason.startswith("HTTP 503") or reason == "timed out" or reason.startswith("HTTP 50")
+                if transient and attempt + 1 < attempts:
+                    time.sleep(RETRY_BACKOFF_S * 2 ** attempt)
+                    continue
+                if i + 1 == len(models):
+                    raise RuntimeError("; ".join(notes + [f"{model} {reason}"])) from None
+                notes.append(f"{model} {reason}, switched to {models[i + 1][0]}")
+                break
+    raise RuntimeError("no reasoning model configured")
+
+
+FEEDBACK = {
+    "no_snake_case_identifiers_in_prose": "The prose contains code identifiers ({detail}). Rewrite every one of them in plain "
+                                          "English words with spaces (e.g. 'German bridge day', 'holiday low demand'); the "
+                                          "market_regime field keeps its enum value, but no text field may contain an underscore.",
+    "no_raw_decimal_probabilities_in_prose": "Write these probabilities as whole percentages: {detail}.",
+}
+
+
+def _feedback(check: dict) -> str:
+    """Plain-language correction for a failed desk check, sent back with the retry."""
+    tmpl = FEEDBACK.get(check["check"])
+    return tmpl.format(detail=check["detail"]) if tmpl else f"{check['check']} failed {check['detail']}".strip()
 
 
 def generate_briefing(packet: DayTradingContextPacket, key: str | None) -> dict:
     """Run the 3-call chain with graceful degradation; always returns a guardrail-verified briefing."""
     packet_json = packet.model_dump_json()
     errors: list[str] = []
-    gate, memo, mode = None, None, "deterministic_template"
+    failover: list[str] = []
+    gate, memo, mode, used = None, None, "deterministic_template", None
     if key:
         try:
-            gate = _call_decisions(packet_json, key)
+            gate = _call_decisions(packet, key)
         except Exception as exc:  # APIError, tier restrictions (e.g. Vertex Express AQ.* keys), network
             errors.append(f"decisions: {type(exc).__name__}: {_sanitize(exc, key)}")
         try:
-            memo = _call_hydrogen(packet_json, gate or deterministic_risk_gate(packet))
+            memo, used, failover = _call_reasoning(packet, gate or deterministic_risk_gate(packet))
             mode = "live_gemini"
         except Exception as exc:
-            errors.append(f"interactions: {type(exc).__name__}: {_sanitize(exc, key)}")
+            errors.append(f"interactions: {_sanitize(exc, key)}")
         if gate is None and memo is not None:
             # derive calibrated-style scores from the hydrogen memo when the decisions API is unavailable
             regime_map = {"scarcity_dunkelflaute": "scarcity_protocol", "solar_cannibalization": "opportunistic_flex",
@@ -384,26 +592,58 @@ def generate_briefing(packet: DayTradingContextPacket, key: str | None) -> dict:
             reg = regime_map[memo.market_regime]
             gate = RiskGate(desk_execution_regime=reg, desk_execution_probabilities={r: (0.7 if r == reg else 0.1) for r in REGIMES},
                             trigger_industrial_load_shift=float(any(abs(o.flex_dispatch_mw) > 1 for o in memo.block_orders)),
-                            tail_risk_severity=float(memo.risk_level), source=f"derived from {GEMINI_REASONING_MODEL} memo")
+                            tail_risk_severity=float(memo.risk_level), source=f"derived from {used} memo")
     if gate is None:
         gate = deterministic_risk_gate(packet)
     if memo is None:
         memo = deterministic_memo(packet, gate)
         mode = "deterministic_template"
     audit = verify_trading_memo_guardrails(memo, packet)
+    for _ in range(FEEDBACK_ROUNDS):   # a rejected live draft goes back with plain-language corrections
+        if audit["passed"] or mode != "live_gemini":
+            break
+        failed = "; ".join(_feedback(c) for c in audit["checks"] if not c["passed"])
+        try:
+            memo, used, notes = _call_reasoning(packet, gate, feedback=failed)
+            failover += notes
+            audit = verify_trading_memo_guardrails(memo, packet)
+        except Exception as exc:
+            errors.append(f"interactions retry: {_sanitize(exc, key)}")
     if not audit["passed"] and mode == "live_gemini":
-        errors.append("guardrails rejected live memo -> deterministic template substituted")
-        memo, mode = deterministic_memo(packet, gate), "deterministic_template_after_guardrail_rejection"
+        failed_checks = ", ".join(f"{c['check']} {c['detail']}".strip() for c in audit["checks"] if not c["passed"])
+        errors.append(f"guardrails rejected the live memo ({failed_checks}); rule-based memo substituted")
+        memo, mode, used = deterministic_memo(packet, gate), "deterministic_template_after_guardrail_rejection", None
         audit = verify_trading_memo_guardrails(memo, packet)
     return {
         "mode": mode,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "models": {"decision": GEMINI_DECISION_MODEL, "reasoning": GEMINI_REASONING_MODEL},
+        "models": {"decision": GEMINI_DECISION_MODEL, "reasoning": GEMINI_REASONING_MODEL,
+                   "reasoning_failover": [m[0] for m in GEMINI_REASONING_MODELS]},
+        "reasoning_model_used": used,
+        "failover_notes": [_sanitize(n, key) for n in failover],
         "packet": json.loads(packet_json),
+        "packet_hash": packet_hash(packet),
         "risk_gate": gate.model_dump(),
         "memo": memo.model_dump(),
         "guardrail_audit": audit,
         "api_errors": errors,
+    }
+
+
+def summarize_briefings(gem: dict) -> dict:
+    """Compact Gemini block for metrics_summary.json."""
+    b = gem["briefings"]
+    return {
+        "served_from": gem["served_from"], "all_live": gem["all_live"],
+        "days": {k: {"date": v["packet"]["delivery_date"], "mode": v["mode"], "guardrails_passed": v["guardrail_audit"]["passed"],
+                     "checks_passed": sum(c["passed"] for c in v["guardrail_audit"]["checks"]),
+                     "checks_total": len(v["guardrail_audit"]["checks"]), "reasoning_model_used": v.get("reasoning_model_used"),
+                     "regime": v["risk_gate"]["desk_execution_regime"], "tail_risk": v["risk_gate"]["tail_risk_severity"],
+                     "headline": v["memo"]["headline"]} for k, v in b.items()},
+        "all_guardrails_passed": all(v["guardrail_audit"]["passed"] for v in b.values()),
+        "models": {"decision": GEMINI_DECISION_MODEL, "reasoning": GEMINI_REASONING_MODEL,
+                   "reasoning_failover": [m[0] for m in GEMINI_REASONING_MODELS],
+                   "reasoning_used": sorted({v.get("reasoning_model_used") for v in b.values() if v.get("reasoning_model_used")})},
     }
 
 
@@ -420,23 +660,40 @@ def select_iconic_days(pred: pd.DataFrame, feats_2025: pd.DataFrame) -> dict[str
     return days
 
 
+def packet_hash(packet: DayTradingContextPacket) -> str:
+    """SHA-256 of the canonical packet JSON: a cached memo is only reused for exactly the inputs it was written for."""
+    return hashlib.sha256(packet.model_dump_json().encode("utf-8")).hexdigest()
+
+
+def _reusable(entry: dict | None, packet: DayTradingContextPacket, key: str | None, refresh: bool) -> bool:
+    """A cached briefing is served only if its packet is unchanged and its memo still passes every guardrail."""
+    if not entry or entry.get("packet_hash") != packet_hash(packet):
+        return False
+    if key and (refresh or entry.get("mode") != "live_gemini"):
+        return False  # with a key, try for a fresh live memo unless the cached one is already live
+    audit = verify_trading_memo_guardrails(entry["memo"], packet)
+    entry["guardrail_audit"] = audit
+    return bool(audit["passed"])
+
+
 def run_briefings(packets: dict[str, DayTradingContextPacket], refresh: bool = False) -> dict:
-    """Live (key present) -> cache (key absent, cache present) -> deterministic template."""
+    """Per day: verified cache entry (same packet hash, guardrails pass) -> live Gemini (key present) -> rule-based memo."""
     key = load_api_key()
-    cache = json.loads(GEMINI_CACHE_PATH.read_text(encoding="utf-8")) if GEMINI_CACHE_PATH.exists() else None
-    same_days = cache is not None and {k: v["packet"]["delivery_date"] for k, v in cache.get("briefings", {}).items()} == {
-        k: p.delivery_date for k, p in packets.items()}
-    if cache and same_days and (not key or (not refresh and cache.get("all_live"))):
-        cache["served_from"] = "verified_cache"
-        for k, p in packets.items():  # re-audit against the current packet
-            cache["briefings"][k]["guardrail_audit"] = verify_trading_memo_guardrails(cache["briefings"][k]["memo"], p)
-        return cache
-    briefings = {k: generate_briefing(p, key) for k, p in packets.items()}
+    cache = json.loads(GEMINI_CACHE_PATH.read_text(encoding="utf-8")) if GEMINI_CACHE_PATH.exists() else {}
+    cached = cache.get("briefings", {})
+    briefings, reused = {}, []
+    for k, p in packets.items():
+        if _reusable(cached.get(k), p, key, refresh):
+            briefings[k] = cached[k]
+            reused.append(k)
+        else:
+            briefings[k] = generate_briefing(p, key)
     out = {
         "sdk": "google-genai >= 3.5.0",
         "key_present": bool(key),
         "all_live": all(b["mode"] == "live_gemini" for b in briefings.values()),
-        "served_from": "live_api" if key else "deterministic_template",
+        "served_from": ("verified_cache" if len(reused) == len(packets)
+                        else "live_api" if key else "deterministic_template"),
         "briefings": briefings,
     }
     GEMINI_CACHE_PATH.write_text(json.dumps(out, indent=2, default=float), encoding="utf-8")

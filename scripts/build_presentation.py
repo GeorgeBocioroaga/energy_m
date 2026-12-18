@@ -24,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import AUTHOR, DELIVERABLES_DIR, FIGURES_DIR, GEMINI_CACHE_PATH, METRICS_PATH  # noqa: E402
+from src.gemini_advisor import REGIME_NAMES  # noqa: E402
 from src.plotting import FIG_FILES  # noqa: E402
 from src.preprocessing import STRICT_CUTOFF_ONLY_COLS  # noqa: E402
 
@@ -41,7 +42,14 @@ def rgb(h: str) -> RGBColor:
 
 
 def eur(x: float) -> str:
-    return f"€{x / 1e6:,.2f}m" if abs(x) >= 1e6 else f"€{x / 1e3:,.0f}k"
+    sign = "−" if x < 0 else ""
+    x = abs(x)
+    return f"{sign}€{x / 1e6:,.2f}m" if x >= 1e6 else f"{sign}€{x / 1e3:,.0f}k"
+
+
+def pm(x: float, d: int = 2) -> str:
+    """Price per MWh with a prefixed euro sign, e.g. €12.30/MWh."""
+    return f"{'−' if x < 0 else ''}€{abs(x):,.{d}f}/MWh"
 
 
 # ============================================================================ primitives
@@ -94,13 +102,15 @@ def arrow(slide, name, x, y, w, h, fill=ICE):
     return shp
 
 
-def picture(slide, name, fig: int, x, y, w, h):
-    """Fit a figure inside the (w, h) box preserving aspect ratio; centred horizontally."""
+def picture(slide, name, fig: int, x, y, w, h, valign: str = "top"):
+    """Fit a figure inside the (w, h) box preserving aspect ratio; centred horizontally, top-aligned by default
+    so paired figures share the same upper edge."""
     path = FIGURES_DIR / FIG_FILES[fig]
     with Image.open(path) as im:
         ar = im.height / im.width
     pw, ph = (w, w * ar) if w * ar <= h else (h / ar, h)
-    pic = slide.shapes.add_picture(str(path), Inches(x + (w - pw) / 2), Inches(y + (h - ph) / 2), Inches(pw), Inches(ph))
+    top = y if valign == "top" else y + (h - ph) / 2
+    pic = slide.shapes.add_picture(str(path), Inches(x + (w - pw) / 2), Inches(top), Inches(pw), Inches(ph))
     pic.name = name
     return pic
 
@@ -190,33 +200,40 @@ def build(m: dict, cache: dict) -> Presentation:
     prs.slide_width, prs.slide_height = Inches(SW), Inches(SH)
     notes = []
 
+    alpha = fin["ml_alpha_vs_naive_desk_eur"]
+    ws = p1["wear_sensitivity"]
+    net_lo, net_hi = fin["combined_net_wear_range_eur"]
+    w10 = ws.get("10", list(ws.values())[-1])
+
     # 1 · Cover ---------------------------------------------------------------------------
     s = new_slide(prs, dark=True)
     text(s, "cover_tag", 0.8, 1.0, 11.5, 0.35, ["DATA SCIENCE TECHNICAL ASSESSMENT · EPEX SPOT DE-LU"], size=12, color=ICE, bold=True)
     text(s, "cover_title", 0.8, 1.45, 11.7, 1.5, ["Day-Ahead European Power Forecasting & AI-Guided Procurement Optimization"], size=36, color=WHITE, bold=True)
-    text(s, "cover_sub", 0.8, 3.05, 11.5, 0.5, ["Four coupled engines — demand, price, HiGHS MILP and a guardrailed Gemini 4 copilot — audited on all 8,760 hours of 2025"], size=16, color=ICE)
-    text(s, "cover_author", 0.8, 3.7, 11.5, 0.4, [AUTHOR], size=16, color=WHITE, bold=True)
+    text(s, "cover_sub", 0.8, 3.0, 11.5, 0.65, ["Demand and price forecasts, a battery dispatch optimiser and a Gemini 4 desk copilot, backtested on all 8,760 hours of 2025"], size=16, color=ICE)
+    text(s, "cover_author", 0.8, 3.75, 11.5, 0.4, [AUTHOR], size=16, color=WHITE, bold=True)
     for j, (v, lab, col) in enumerate([(f"−{k['demand_improvement_vs_entsoe_pct']:.0f}%", "demand error vs ENTSO-E", "34D399"),
-                                       (f"{k['price_mae_eur']:.1f} €", "price MAE per MWh, 2025", "93C5FD"),
-                                       (eur(k["combined_annual_eur"]), "audited 2025 value, 1 GW book", "FCD34D")]):
+                                       (pm(k["price_mae_eur"]), "price MAE, 2025 holdout", "93C5FD"),
+                                       (eur(alpha), "forecasting alpha vs a naive desk", "FCD34D")]):
         x = 0.8 + j * 4.0
         text(s, f"cover_kpi{j}_v", x, 4.75, 3.6, 0.8, [v], size=40, color=col, bold=True)
         text(s, f"cover_kpi{j}_l", x, 5.55, 3.6, 0.4, [lab], size=13, color=ICE)
     footer(s, 1, dark=True)
-    notes.append("Cover. Real Kaggle data only; every figure in this deck is injected from reports/metrics_summary.json.")
+    notes.append("A 1 GW German supplier has to bid the day-ahead auction by 12:00 with data up to 10:00 the day before. "
+                 "I built the forecasting, dispatch and decision stack for that problem and tested it on 2025, a year none of the models saw.")
 
     # 2 · Executive summary ------------------------------------------------------------------
     s = new_slide(prs)
-    header(s, "Executive summary", f"Four engines turn a 14-37 h forecasting problem into {eur(k['combined_annual_eur'])} of audited 2025 value for a 1 GW supplier")
-    cards = [(f"−{k['demand_improvement_vs_entsoe_pct']:.1f}%", "Demand error vs ENTSO-E", f"MAE {k['demand_mae_mw']:,.0f} vs {k['entsoe_mae_mw']:,.0f} MW · DM p={k['demand_dm_pvalue']:.0e}", EMERALD),
-             (f"{k['price_mae_eur']:.2f} €", "Price MAE per MWh", f"Weekly naive {k['naive_price_mae_eur']:.2f} € · −{k['price_improvement_vs_naive_pct']:.0f}%", BLUE),
-             (f"{k['neg_price_roc_auc']:.3f}", "ROC-AUC, price ≤ 0 €", f"{k['nonpositive_hours_2025']} non-positive hours in 2025", VIOLET),
-             (eur(k["combined_annual_eur"]), "Audited 2025 value", f"MILP {eur(k['pillar1_annual_eur'])} + hedge {eur(k['pillar2_annual_eur'])}", AMBER)]
+    header(s, "Executive summary", f"{eur(k['combined_annual_eur'])} of 2025 portfolio value for a 1 GW supplier, {eur(alpha)} of it earned by better forecasts")
+    cards = [(f"−{k['demand_improvement_vs_entsoe_pct']:.1f}%", "Demand error vs ENTSO-E", f"MAE {k['demand_mae_mw']:,.0f} vs {k['entsoe_mae_mw']:,.0f} MW · DM p < 0.0001", EMERALD),
+             (pm(k["price_mae_eur"]), "Price MAE, 2025", f"Weekly naive {pm(k['naive_price_mae_eur'])} · −{k['price_improvement_vs_naive_pct']:.0f}%", BLUE),
+             (f"{k['neg_price_roc_auc']:.3f}", "ROC-AUC, price ≤ €0", f"{k['nonpositive_hours_2025']} non-positive hours in 2025", VIOLET),
+             (eur(alpha), "Forecasting alpha", f"Battery +{eur(k['pillar1_ml_uplift_eur'])} · hedge +{eur(k['pillar2_annual_eur'])} vs naive", AMBER)]
     for j, c in enumerate(cards):
         kpi_card(s, f"kpi{j}", 0.55 + j * 3.1, 1.2, 2.9, 1.5, *c)
     steps = [("Problem", "Bid 24 hours before 12:00 CET with data only to D-1 10:00 — 14-37 h ahead, through negative-price and scarcity regimes."),
-             ("4-engine architecture", "Demand ensemble + CQR · anchored price blend + regime classifiers · HiGHS MILP + newsvendor hedge · Gemini 4 copilot with guardrails."),
-             ("Audited 2025 impact", f"Spot arbitrage settled on real EPEX prices: {eur(p1['annual_gain_eur'])} (95% CI {eur(p1['bootstrap_ci95'][0])}-{eur(p1['bootstrap_ci95'][1])}), {p1['oracle_capture_ratio_pct']:.0f}% of the oracle.")]
+             ("Approach", "Demand and price ensembles with conformal bands, regime classifiers, a HiGHS battery MILP, a newsvendor hedge and a guardrailed Gemini 4 memo."),
+             ("2025 backtest", f"Battery + hedge earn {eur(k['combined_annual_eur'])} gross, {eur(net_lo)}-{eur(net_hi)} after LFP wear. "
+                               f"{eur(k['pillar1_naive_dispatch_eur'])} of that a D-7 naive desk would also capture.")]
     for j, (h, b) in enumerate(steps):
         x = 0.55 + j * 4.15
         rect(s, f"BG_step{j}", x, 2.85, 3.75, 2.55, fill=SLATE_BG, line=GRID)
@@ -226,14 +243,16 @@ def build(m: dict, cache: dict) -> Presentation:
             arrow(s, f"arrow{j}", x + 3.8, 3.95, 0.3, 0.35)
     text(s, "exec_takeaway", 0.55, 5.65, 12.2, 1.3, [
         [("Decision asked: ", {"bold": True, "color": NAVY}), ("approve a 90-day production pilot on GCP (Cloud Run at 10:45 CET, bids to the desk by 11:05 CET) with the PICP and drift monitors as go/no-go gates.", {})],
-        [("Leakage guarantee: ", {"bold": True, "color": NAVY}), (f"{len(STRICT_CUTOFF_ONLY_COLS)} realised and market-coupled columns are reachable only at or before D-1 10:00 — proven bit-for-bit by a corruption test.", {})]], size=14)
+        [("No look-ahead: ", {"bold": True, "color": NAVY}), (f"all {len(STRICT_CUTOFF_ONLY_COLS)} realised and market-coupled columns are read only up to D-1 10:00 — a corruption test proves the feature matrix is unchanged bit for bit.", {})]], size=14)
     footer(s, 2)
-    notes.append("Executive summary: the four KPI cards are the headline gates; the three boxes tell the story from problem to audited value.")
+    notes.append(f"Two numbers matter here. The battery and the hedge are worth {eur(k['combined_annual_eur'])} a year on 2025 prices, but "
+                 f"a desk running the same optimiser on last week's prices would already make {eur(k['pillar1_naive_dispatch_eur'])} of that. "
+                 f"The part the models add is {eur(alpha)}, and that is the figure I would defend in front of the risk committee.")
 
     # 3 · Market context ----------------------------------------------------------------------
     s = new_slide(prs)
     y25 = m["data"]["annual_regimes"]["2025"]
-    header(s, "Market context 2019-2025", f"Negative prices became structural: {y25['negative_hours']} hours below 0 € in 2025, while scarcity spikes still reach {y25['max_price']:.0f} €/MWh")
+    header(s, "Market context 2019-2025", f"Negative prices became structural: {y25['negative_hours']} hours below €0 in 2025, while scarcity spikes still reach {pm(y25['max_price'], 0)}")
     picture(s, "fig01", 1, 0.55, 1.25, 7.4, 5.75)
     rect(s, "BG_gate", 8.2, 1.2, 4.6, 5.85, fill=SLATE_BG, line=GRID)
     text(s, "gate_title", 8.4, 1.32, 4.2, 0.4, ["The 12:00 CET gate-closure challenge"], size=15, bold=True)
@@ -245,25 +264,26 @@ def build(m: dict, cache: dict) -> Presentation:
         text(s, f"tl_t{j}", 8.8, yy - 0.04, 1.3, 0.4, [t], size=14, bold=True, color=col)
         text(s, f"tl_l{j}", 10.1, yy - 0.04, 2.55, 0.62, [lab], size=13)
     text(s, "ctx_body", 8.4, 5.05, 4.2, 1.9, [
-        f"2025 mean {y25['mean_price']:.2f} €/MWh; min {y25['min_price']:.2f}, max {y25['max_price']:.2f}",
-        f"Nuclear exit 15 Apr 2023 removed {m['data']['D6_nuclear_phaseout']['pre']['mean_nuclear_mw'] / 1000:.1f} GW of average baseload"], size=13, bullets=True)
+        f"2025 mean {pm(y25['mean_price'])}; min {pm(y25['min_price'])}, max {pm(y25['max_price'])}",
+        f"Nuclear exit on 15 Apr 2023 removed {m['data']['D6_nuclear_phaseout']['pre']['mean_nuclear_mw'] / 1000:.1f} GW of average baseload"], size=13, bullets=True)
     footer(s, 3)
-    notes.append("Fig 1 plus the causal timeline. Everything after D-1 10:00 is invisible to the models.")
+    notes.append("Seven years, several regimes: the 2022 gas crisis, the nuclear exit, and a solar build-out that now pushes prices below zero "
+                 "on most spring weekends. The timeline on the right is the constraint everything else respects.")
 
-    # 4 · Forensic audit --------------------------------------------------------------------------
+    # 4 · Data hygiene ----------------------------------------------------------------------------
     s = new_slide(prs)
     fs = m["feature_selection"]
-    header(s, "Forensic data audit & feature selection", "Six data traps neutralised before modelling; a shadow-noise funnel keeps only features that beat pure noise")
+    header(s, "Data hygiene & market-coupling causality", "Six market-data anomalies handled causally; a shadow-noise funnel keeps only features that beat pure noise")
     npct = [v for v in m["data"]["D3_ntc_null_pct"].values() if v > 0]
-    rows = [("D1", f"Coupling & realised-data leakage ({len(STRICT_CUTOFF_ONLY_COLS)} cols)", "Cutoff-only lookup at D-1 10:00"),
-            ("D2", f"2026 boundary row ({m['data']['raw_rows']:,} raw)", f"Exactly {m['data']['clean_rows']:,} local hours"),
-            ("D3", f"NTC gaps {min(npct):.0f}-{max(npct):.0f}% (FBMC)", "Regime flag, never dropna()"),
-            ("D4", "Gas/carbon weekend gaps", "Causal forward-fill only"),
-            ("D5", f"{m['data']['D5_load_forecast_nulls']} missing TSO forecasts", "Same hour, previous week"),
-            ("D6", "Nuclear phase-out 15 Apr 2023", "Structural break dummy")]
+    rows = [("1", f"Neighbour prices & flows are cleared with DE ({len(STRICT_CUTOFF_ONLY_COLS)} cols)", "Read only up to D-1 10:00"),
+            ("2", f"Boundary row in 2026 ({m['data']['raw_rows']:,} raw rows)", f"Exactly {m['data']['clean_rows']:,} local hours"),
+            ("3", f"NTC gaps {min(npct):.0f}-{max(npct):.0f}% after flow-based coupling", "Regime flag, rows kept"),
+            ("4", "Gas/carbon weekend gaps", "Causal forward-fill only"),
+            ("5", f"{m['data']['D5_load_forecast_nulls']} missing TSO forecasts", "Same hour, previous week"),
+            ("6", "Nuclear phase-out 15 Apr 2023", "Structural-break dummy")]
     tbl = s.shapes.add_table(len(rows) + 1, 3, Inches(0.55), Inches(1.3), Inches(6.3), Inches(4.2)).table
     s.shapes[-1].name = "trap_table"
-    for c, (h, wdt) in enumerate([("Trap", 0.7), ("Anomaly found", 2.9), ("Rule implemented", 2.7)]):
+    for c, (h, wdt) in enumerate([("#", 0.45), ("Issue in the raw data", 3.35), ("How it is handled", 2.5)]):
         tbl.columns[c].width = Inches(wdt)
         cell = tbl.cell(0, c)
         cell.text = h
@@ -283,44 +303,46 @@ def build(m: dict, cache: dict) -> Presentation:
     text(s, "funnel_note", 0.55, 5.75, 6.3, 1.25, [
         f"Shadow filter kept {fs['load']['n_selected_shadow']}/{fs['load']['n_candidates']} demand and {fs['price']['n_selected_shadow']}/{fs['price']['n_candidates']} price features",
         f"Ablation chose k = {fs['load']['final_k']} (demand) and k = {fs['price']['final_k']} (price) on walk-forward CV"], size=14, bullets=True)
-    picture(s, "fig06", 6, 7.1, 1.25, 5.7, 5.75)
+    picture(s, "fig06", 6, 7.1, 1.3, 5.7, 5.7)
     footer(s, 4)
-    notes.append("Forensic table and Fig 6.")
+    notes.append("The first issue is the one that quietly breaks most day-ahead models: neighbour prices are cleared by the same "
+                 "EUPHEMIA run as the German price, so using them at delivery time is look-ahead. Everything realised is read at 10:00 on D-1 or earlier.")
 
     # 5 · Physical drivers -------------------------------------------------------------------------
     s = new_slide(prs)
     e = m["econometrics"]
     header(s, "Physical market drivers", f"Residual load sets the price (Spearman ρ = {e['spearman_resload_price_2023_2025']:.2f}); the solar trough at 10-16 h is the cheapest window of the day")
-    picture(s, "fig02", 2, 0.55, 1.25, 6.1, 3.75)
-    picture(s, "fig03", 3, 6.85, 1.25, 5.95, 3.75)
+    picture(s, "fig02", 2, 0.55, 1.25, 6.1, 3.85)
+    picture(s, "fig03", 3, 6.85, 1.25, 5.95, 3.85)
     raw, res = st["price_eur_mwh (raw)"], st["price_residual (7d anchor)"]
     stats = [(f"p = {raw['kpss_pvalue']:.2f}", "KPSS, raw price: stationarity rejected", CORAL),
              (f"p = {res['kpss_pvalue']:.2f}", "KPSS, 7-day-anchor residual: stationary", EMERALD),
-             (f"{y25['non_positive_hours']} h", "hours ≤ 0 € in 2025, mostly April-September", VIOLET)]
+             (f"{y25['non_positive_hours']} h", "hours at or below €0 in 2025, mostly April-September", VIOLET)]
     for j, (v, lab, col) in enumerate(stats):
         x = 0.55 + j * 4.15
         rect(s, f"BG_stat{j}", x, 5.3, 3.9, 1.65, fill=SLATE_BG, line=GRID)
         text(s, f"stat{j}_v", x + 0.2, 5.42, 3.5, 0.65, [v], size=28, bold=True, color=col)
         text(s, f"stat{j}_l", x + 0.2, 6.1, 3.5, 0.75, [lab], size=13)
     footer(s, 5)
-    notes.append("Figs 2 and 3 plus the ADF/KPSS evidence for the anchor decomposition.")
+    notes.append("Residual load explains most of the price through the merit order, and gas sets the slope of the upper branch. "
+                 "The raw price is not stationary; the gap to its own 7-day average is, which is why several members model that gap.")
 
     # 6 · Methodology ------------------------------------------------------------------------------
     s = new_slide(prs)
     header(s, "Methodology & validation", "Four paradigms per engine, a 48 h purged walk-forward CV and a strict out-of-time 2025 holdout")
     eng = [("Engine 1 · Demand", "Spline Ridge · LightGBM · CatBoost · 24h PyTorch net on the TSO residual; rolling 60-day CQR", BLUE),
-           ("Engine 2 · Price", "Anchored + level LightGBM, CatBoost, 24h net; CQR P10-P90; isotonic P(≤0), P(>150)", VIOLET),
-           ("Engine 3 · Optimiser", "HiGHS MILP ±100 MW / 400 MWh, η = 92%; newsvendor quantile hedge; block bootstrap", EMERALD),
-           ("Engine 4 · Gemini 4", "decision-1 risk gate + hydrogen JSON memo + deterministic EPEX guardrails", AMBER)]
+           ("Engine 2 · Price", "Spline Ridge, anchored + level LightGBM and CatBoost, 24h net; CQR P10-P90; isotonic P(≤0), P(>150)", VIOLET),
+           ("Engine 3 · Optimiser", "HiGHS MILP ±100 MW / 400 MWh, η = 92%; newsvendor hedge; circular block bootstrap", EMERALD),
+           ("Engine 4 · Gemini 4", "decision-1 risk gate + hydrogen JSON memo (flash-lite failover) + EPEX guardrails", AMBER)]
     for j, (h, b, col) in enumerate(eng):
         x = 0.55 + j * 3.1
         rect(s, f"BG_eng{j}", x, 1.2, 2.9, 2.6, fill=SLATE_BG, line=GRID)
-        rect(s, f"eng{j}_dot", x + 0.2, 1.38, 0.3, 0.3, fill=col)
-        text(s, f"eng{j}_h", x + 0.6, 1.32, 2.2, 0.45, [h], size=15, bold=True, color=col)
+        rect(s, f"eng{j}_dot", x + 0.18, 1.42, 0.22, 0.22, fill=col)
+        text(s, f"eng{j}_h", x + 0.48, 1.3, 2.32, 0.48, [h], size=14, bold=True, color=col)
         text(s, f"eng{j}_b", x + 0.2, 1.85, 2.55, 1.85, [b], size=13)
     text(s, "cv_title", 0.55, 4.0, 12.2, 0.4, ["Walk-forward validation: expanding train · 48 h embargo · validation"], size=15, bold=True)
     from src.validation import CV_FOLDS
-    fmt = lambda a: pd.Timestamp(a).strftime("%Y-%m")
+    fmt = lambda a: pd.Timestamp(a).strftime("%Y-%m")  # noqa: E731
     folds = [(f"Fold {i + 1}", f"{fmt(a)} → {fmt(b)}") for i, (a, b) in enumerate(CV_FOLDS)] + [("Holdout", "2025 · 8,760 h")]
     for j, (f, rng) in enumerate(folds):
         yy = 4.5 + j * 0.4
@@ -332,7 +354,8 @@ def build(m: dict, cache: dict) -> Presentation:
         rect(s, f"fold{j}_val", 1.6 + tr_w + 0.12, yy + 0.04, vw, 0.26, fill=(CORAL if hold else BLUE), rounded=False)
         text(s, f"fold{j}_rng", 1.6 + tr_w + vw + 0.25, yy, 2.2, 0.34, [rng], size=11, color=SLATE)
     footer(s, 6)
-    notes.append("Validation: 5 folds over the post-nuclear regime; the 2025 holdout uses quarterly expanding refits with the same 48 h embargo.")
+    notes.append("Five folds cover the post-nuclear market. Hyper-parameters, blend weights and the battery's price signal are all chosen "
+                 "on these folds; 2025 is touched only once, with quarterly refits and the same 48-hour embargo.")
 
     # 7 · Engine 1 results ---------------------------------------------------------------------------
     s = new_slide(prs)
@@ -341,51 +364,56 @@ def build(m: dict, cache: dict) -> Presentation:
     dmv = d["diebold_mariano"]["M4_vs_ENTSOE"]
     insight_card(s, "e1", 8.2, 1.2, 4.6, 5.85, "Why it wins", [
         f"MAE {k['demand_mae_mw']:,.0f} MW vs ENTSO-E {k['entsoe_mae_mw']:,.0f} MW on all 8,760 hours of 2025",
-        f"HAC Diebold-Mariano: DM = {dmv['dm_stat']:.1f}, p = {dmv['p_value']:.0e}",
-        f"Learns the TSO's drifting hourly bias from data observed by 10:00 on D-1",
+        f"HAC Diebold-Mariano: DM = {dmv['dm_stat']:.1f}, p < 0.0001",
+        "Learns the TSO's drifting hourly bias from data observed by 10:00 on D-1",
         f"Rolling CQR lifts coverage from {100 * d['intervals_2025_uncalibrated']['picp_80']:.0f}% to {k['demand_picp80_pct']:.1f}% with 0 quantile crossings",
-        f"Realistic forecast-weather noise costs only +{d['nwp_stress_test']['degradation_pct']:.1f}% MAE"])
+        f"Realistic forecast-weather noise moves MAE by only {d['nwp_stress_test']['degradation_pct']:+.2f}%"])
     footer(s, 7)
-    notes.append("Fig 7 and the Diebold-Mariano evidence.")
+    notes.append("The TSO forecast is good on average but biased by hour and season, and the bias drifts. The ensemble learns that bias "
+                 "from what is known at 10:00, so it is a correction layer, not a replacement for the TSO's own model.")
 
     # 8 · Engine 2 & SHAP -------------------------------------------------------------------------------
     s = new_slide(prs)
-    header(s, "Engine 2 · Price & SHAP", f"Price MAE of {k['price_mae_eur']:.2f} €/MWh and a {k['neg_price_roc_auc']:.3f} ROC-AUC negative-price detector, with physically explainable drivers")
+    header(s, "Engine 2 · Price & SHAP", f"Price MAE of {pm(k['price_mae_eur'])} and a {k['neg_price_roc_auc']:.3f} ROC-AUC negative-price detector, with physically explainable drivers")
     picture(s, "fig08", 8, 0.55, 1.25, 6.1, 3.9)
     picture(s, "fig12", 12, 6.85, 1.25, 5.95, 3.9)
     pf = p["anchoring_finding"]
-    stats = [(f"{k['price_mae_eur']:.2f} €", f"MAE vs {k['naive_price_mae_eur']:.2f} naive and {k['unanchored_price_mae_eur']:.2f} level-only LGBM", BLUE),
+    stats = [(pm(k["price_mae_eur"]), f"MAE vs {pm(k['naive_price_mae_eur'])} naive and {pm(k['unanchored_price_mae_eur'])} for the best single model", BLUE),
              (f"{k['price_picp80_pct']:.1f}%", "P10-P90 coverage after rolling CQR", EMERALD),
-             (f"{k['spike_roc_auc']:.3f}", "ROC-AUC for scarcity spikes above 150 €", CORAL)]
+             (f"{k['spike_roc_auc']:.3f}", "ROC-AUC for scarcity spikes above €150/MWh", CORAL)]
     for j, (v, lab, col) in enumerate(stats):
         x = 0.55 + j * 4.15
         rect(s, f"BG_pst{j}", x, 5.35, 3.9, 1.6, fill=SLATE_BG, line=GRID)
         text(s, f"pst{j}_v", x + 0.2, 5.45, 3.5, 0.6, [v], size=28, bold=True, color=col)
         text(s, f"pst{j}_l", x + 0.2, 6.1, 3.5, 0.75, [lab], size=13)
     footer(s, 8)
-    notes.append(f"Anchoring finding: anchored LGBM CV MAE {pf['cv_mae_anchored_lgbm']:.2f} vs level LGBM {pf['cv_mae_level_lgbm']:.2f}. {pf['note']}")
+    notes.append(f"{pf['note']} The SHAP panel explains the blend itself, not one member, so the waterfalls add up to the price the desk sees.")
 
     # 9 · Engine 3 ------------------------------------------------------------------------------------
     s = new_slide(prs)
-    header(s, "Engine 3 · Financial backtest", f"MILP arbitrage settled on real 2025 prices earns {eur(p1['annual_gain_eur'])} ({p1['oracle_capture_ratio_pct']:.0f}% of perfect foresight); both pillars are positive at 95% confidence")
+    header(s, "Engine 3 · Financial backtest", f"The battery earns {eur(p1['annual_gain_eur'])} on realised 2025 prices — {eur(p1['ml_uplift_vs_naive_eur'])} more than the same MILP run on a D-7 naive forecast")
     picture(s, "fig10", 10, 0.55, 1.25, 6.1, 3.85)
     picture(s, "fig11", 11, 6.85, 1.25, 5.95, 3.85)
-    pills = [("Pillar 1 · 100% real spot arbitrage", f"{eur(p1['annual_gain_eur'])} · CI {eur(p1['bootstrap_ci95'][0])} to {eur(p1['bootstrap_ci95'][1])} · {p1['equivalent_full_cycles']:.0f} full cycles", EMERALD),
-             ("Pillar 2 · quantile stress-test", f"{eur(p2['annual_saving_eur'])} · CI {eur(p2['bootstrap_ci95'][0])} to {eur(p2['bootstrap_ci95'][1])} · CVaR95 −{p2['cvar95_reduction_pct']:.0f}%", BLUE)]
+    pills = [("Pillar 1 · battery arbitrage", f"{eur(p1['annual_gain_eur'])} gross, {p1['equivalent_full_cycles']:.0f} cycles · +{eur(p1['ml_uplift_vs_naive_eur'])} vs naive "
+                                               f"(95% CI from {eur(p1['ml_uplift_bootstrap_ci95'][0])}) · {eur(w10['net_gain_eur'])} net at €{w10['wear_eur_mwh_per_leg']:.0f}/MWh wear, {w10['equivalent_full_cycles']:.0f} cycles", EMERALD),
+             ("Pillar 2 · dynamic quantile hedge", f"{eur(p2['annual_saving_eur'])} vs P50 bidding (95% CI {eur(p2['bootstrap_ci95'][0])}-{eur(p2['bootstrap_ci95'][1])}) · "
+                                                    f"{eur(p2['dynamic_regime_uplift_eur'])} of it from regime switching · CVaR95 −{p2['cvar95_reduction_pct']:.0f}%", BLUE)]
     for j, (h, b, col) in enumerate(pills):
         x = 0.55 + j * 6.25
         rect(s, f"BG_pill{j}", x, 5.35, 6.0, 1.6, fill=SLATE_BG, line=GRID)
-        text(s, f"pill{j}_h", x + 0.2, 5.45, 5.6, 0.45, [h], size=16, bold=True, color=col)
-        text(s, f"pill{j}_b", x + 0.2, 5.95, 5.6, 0.9, [b], size=14)
+        text(s, f"pill{j}_h", x + 0.2, 5.43, 5.6, 0.42, [h], size=16, bold=True, color=col)
+        text(s, f"pill{j}_b", x + 0.2, 5.88, 5.6, 1.0, [b], size=13)
     footer(s, 9)
-    notes.append("Pillar 1 is realised on actual prices; Pillar 2 is a transparent parametric imbalance stress-test with a 3x3 sensitivity matrix.")
+    notes.append(f"Most of the battery's money is the asset, not the model: the naive desk captures {p1['naive_oracle_capture_pct']:.0f}% of the "
+                 f"perfect-foresight value and the forecasts lift that to {p1['oracle_capture_ratio_pct']:.0f}%. At realistic LFP wear of "
+                 f"€5-10/MWh per leg the optimiser cycles less and the net figure falls accordingly; the table is in the notebook.")
 
     # 10 · Engine 4 Gemini -------------------------------------------------------------------------------
     s = new_slide(prs)
     br = cache["briefings"]
-    header(s, "Engine 4 · Gemini 4 copilot", "A calibrated risk gate and a schema-bound order memo, every number audited against EPEX limits before it reaches the desk")
+    header(s, "Engine 4 · Gemini 4 copilot", "A calibrated risk gate and a schema-bound order memo, every number checked against EPEX limits before it reaches the desk")
     flow = [("gemini-decision-1", "Calibrated regime, load-shift and tail-risk scores"), ("gemini-4-hydrogen", "JSON-schema order memo per block"),
-            ("EPEX guardrails", "[-500, 4000] €, ±100 MW, τ in [0.10, 0.90]")]
+            ("EPEX guardrails", "[−€500, €4,000]/MWh, ±100 MW inside 0–400 MWh, no capped scarcity hedge")]
     for j, (h, b) in enumerate(flow):
         x = 0.55 + j * 2.5
         rect(s, f"BG_fl{j}", x, 1.2, 2.2, 1.35, fill=SLATE_BG, line=GRID)
@@ -397,43 +425,54 @@ def build(m: dict, cache: dict) -> Presentation:
     rows = []
     for key, lab in (("solar_negative_cliff", "Solar cliff"), ("winter_dunkelflaute_peak", "Dunkelflaute")):
         b = br[key]
-        peak = max(b["memo"]["block_orders"], key=lambda o: abs(o["flex_dispatch_mw"]))
+        peak = max(b["memo"]["block_orders"], key=lambda o: (o["action"] == "BUY_UPPER_QUANTILE", abs(o["flex_dispatch_mw"])))
+        if key == "solar_negative_cliff":
+            peak = max(b["memo"]["block_orders"], key=lambda o: abs(o["flex_dispatch_mw"]))
+        regime = REGIME_NAMES.get(b["risk_gate"]["desk_execution_regime"], b["risk_gate"]["desk_execution_regime"])
         rows.append([(f"{lab} · {b['packet']['delivery_date']}: ", {"bold": True}),
-                     (f"{b['risk_gate']['desk_execution_regime'].replace('_', ' ')}, tail risk {b['risk_gate']['tail_risk_severity']:.1f}/3; "
-                      f"{peak['block']} h {peak['action'].replace('_', ' ').lower()}, flex {peak['flex_dispatch_mw']:+.0f} MW, cap {peak['limit_price_cap_eur_mwh']:.0f} €", {})])
+                     (f"{regime}, tail risk {b['risk_gate']['tail_risk_severity']:.1f}/3; {peak['block']} h "
+                      f"{peak['action'].replace('_', ' ').lower()}, flex {peak['flex_dispatch_mw']:+.0f} MW, "
+                      f"limit €{peak['limit_price_cap_eur_mwh']:,.0f}/MWh", {})])
     n_pass = sum(b["guardrail_audit"]["passed"] for b in br.values())
-    rows.append([("Audit: ", {"bold": True}), (f"{n_pass}/4 iconic days passed all guardrails · served from {cache['served_from'].replace('_', ' ')}", {})])
+    n_checks = len(next(iter(br.values()))["guardrail_audit"]["checks"])
+    used = sorted({b.get("reasoning_model_used") for b in br.values() if b.get("reasoning_model_used")})
+    src = f"live Gemini ({', '.join(used)})" if cache.get("all_live") and used else "the rule-based fallback"
+    rows.append([("Guardrails: ", {"bold": True}), (f"{n_pass}/4 iconic days pass all {n_checks} checks · memos written by {src}", {})])
     rect(s, "BG_orders", 8.2, 1.2, 4.6, 5.85, fill=SLATE_BG, line=GRID)
     text(s, "orders_title", 8.4, 1.32, 4.2, 0.4, ["Concrete orders on the two extremes"], size=15, bold=True)
     text(s, "orders_body", 8.4, 1.85, 4.2, 5.05, rows, size=13, space_after=12)
     footer(s, 10)
-    notes.append("Gemini 4 copilot: dual-mode live API or verified cache; deterministic fallback keeps the pipeline crash-free.")
+    notes.append("On a scarcity day the firm-load hedge goes in at the €4,000 ceiling. A buy order capped at the P90 forecast would be "
+                 "curtailed exactly when prices spike, leaving the book short at reBAP; a guardrail now rejects any memo that does that.")
 
-    # 11 · Error forensics & GCP ------------------------------------------------------------------------
+    # 11 · Error analysis & GCP ------------------------------------------------------------------------
     s = new_slide(prs)
-    header(s, "Error forensics & production", "Errors concentrate in winter evening ramps; the pipeline is robust to forecast weather and ready for a monitored GCP deployment")
+    header(s, "Error analysis & production", "Errors concentrate in autumn/winter evening ramps; the pipeline is robust to forecast weather and ready for a monitored GCP deployment")
     picture(s, "fig14", 14, 0.55, 1.25, 7.4, 3.0)
     steps = ["BigQuery", "Cloud Run 10:45", "Gemini API", "Drift / PICP", "Dash & BI 11:05"]
     for j, st_ in enumerate(steps):
-        x = 0.55 + j * 1.5
-        rect(s, f"BG_gcp{j}", x, 4.75, 1.3, 0.85, fill=(NAVY if j % 2 == 0 else BLUE))
-        text(s, f"gcp{j}_t", x + 0.05, 4.8, 1.2, 0.75, [st_], size=12, bold=True, color=WHITE, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+        x = 0.55 + j * 1.55
+        rect(s, f"BG_gcp{j}", x, 4.75, 1.2, 0.85, fill=(NAVY if j % 2 == 0 else BLUE))
+        text(s, f"gcp{j}_t", x + 0.04, 4.8, 1.12, 0.75, [st_], size=12, bold=True, color=WHITE, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+        if j < len(steps) - 1:
+            arrow(s, f"gcparr{j}", x + 1.24, 5.04, 0.27, 0.27, fill=SLATE)
     text(s, "gcp_note", 0.55, 5.8, 7.4, 1.2, ["Scheduler at 10:45 CET; bids reach the desk at 11:05 CET, 55 minutes before gate closure. "
                                               "PICP drift outside [75%, 85%] or weekly MAE drift above 15% triggers an automatic refit."], size=13)
     insight_card(s, "e11", 8.2, 1.2, 4.6, 5.85, "Robustness evidence", [
-        f"Demand MAE +{d['nwp_stress_test']['degradation_pct']:.1f}% under AR(1) NWP noise",
-        f"Price MAE +{p['nwp_stress_test']['degradation_pct']:.1f}% under the same noise",
-        f"Price MAE on non-positive hours {p['regime_mae_2025']['non_positive_hours']:.1f} €, on spikes {p['regime_mae_2025']['spike_hours_gt150']:.1f} €",
+        f"Demand MAE {d['nwp_stress_test']['degradation_pct']:+.2f}% under AR(1) NWP noise",
+        f"Price MAE {p['nwp_stress_test']['degradation_pct']:+.2f}% under the same noise",
+        f"Price MAE {pm(p['regime_mae_2025']['non_positive_hours'], 1)} on non-positive hours, {pm(p['regime_mae_2025']['spike_hours_gt150'], 1)} on spikes",
         "Same code path in backtest and production: no leakage-prone refactor"])
     footer(s, 11)
-    notes.append("Fig 14 and the target production architecture.")
+    notes.append("The largest errors sit around the evening ramp, when solar drops off and gas has to follow, and in the autumn scarcity "
+                 "spikes. Those are the hours where the conformal bands are widest, which is what the hedge relies on.")
 
     # 12 · Roadmap ---------------------------------------------------------------------------------------
     s = new_slide(prs, dark=True)
     header(s, "Strategic roadmap", "Three takeaways and a 90-day plan to put the copilot in front of the trading desk", dark=True)
-    take = [("Forecast edge", f"−{k['demand_improvement_vs_entsoe_pct']:.0f}% vs ENTSO-E and {k['price_mae_eur']:.1f} € price MAE, calibrated at ~80%"),
-            ("Money, not metrics", f"{eur(k['combined_annual_eur'])} audited 2025 value; both pillars positive at 95%"),
-            ("Trustworthy AI", "Gemini 4 memos pass deterministic EPEX guardrails before any order")]
+    take = [("Forecast edge", f"−{k['demand_improvement_vs_entsoe_pct']:.0f}% vs ENTSO-E and {pm(k['price_mae_eur'])} price MAE, calibrated at ~80%"),
+            ("Money, not metrics", f"{eur(k['combined_annual_eur'])} of 2025 value ({eur(net_lo)}-{eur(net_hi)} after wear); {eur(alpha)} of it is forecasting alpha"),
+            ("Trustworthy AI", "Gemini 4 memos pass deterministic EPEX guardrails, including the scarcity-cap check, before any order")]
     for j, (h, b) in enumerate(take):
         x = 0.55 + j * 4.15
         rect(s, f"BG_take{j}", x, 1.3, 3.9, 2.3, fill="1E293B")
@@ -448,7 +487,7 @@ def build(m: dict, cache: dict) -> Presentation:
         text(s, f"road{j}_b", x, 4.5, 3.9, 1.2, [b], size=14, color=WHITE)
     text(s, "close", 0.55, 6.0, 12.2, 0.8, ["Ask: green-light the 90-day pilot with PICP and drift monitors as the go/no-go gates"], size=18, bold=True, color=WHITE)
     footer(s, 12, dark=True)
-    notes.append("Close with the decision.")
+    notes.append("The pilot runs in shadow mode first: the copilot proposes, the desk decides, and we compare both against the settled prices every week.")
 
     for slide, n in zip(prs.slides, notes):
         slide.notes_slide.notes_text_frame.text = n

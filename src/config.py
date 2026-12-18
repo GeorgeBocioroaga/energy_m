@@ -31,7 +31,7 @@ SEED = 42
 KAGGLE_DATASET_SLUG = "williamdennis/de-lu-electricity-market"
 LOCAL_TZ = "Europe/Berlin"
 CUTOFF_HOUR_LOCAL = 10          # Last observed actuals at D-1 10:00 Europe/Berlin (2h before 12:00 Gate Closure)
-EMBARGO_HOURS = 48              # Purge gap between CV train end and val start (> max horizon 37h)
+EMBARGO_HOURS = 48              # Purge gap between CV train end and val start (> max horizon 38 h, October DST day)
 CQR_WINDOW_DAYS = 60            # Rolling causal conformal calibration window (60 completed days)
 QUANTILE_GRID = (0.10, 0.25, 0.50, 0.75, 0.80, 0.90)
 TEST_YEAR = 2025
@@ -39,7 +39,7 @@ RECENCY_HALF_LIFE_YEARS = 2.5
 NUCLEAR_PHASEOUT_UTC = "2023-04-15 21:00:00+00:00"
 
 # ----------------------------------------------------------------------------- portfolio & flexibility
-PORTFOLIO_MEAN_MW = 1000.0      # Scaled from DE-LU national mean (~55,308.78 MW -> scale factor ~0.0180803)
+PORTFOLIO_MEAN_MW = 1000.0      # Scaled from the 2019-2024 DE-LU national mean load (pre-holdout, ~55,568 MW)
 FLEX_POWER_MW = 100.0           # +-100 MW max charge / discharge rate (10% flexible load/BESS)
 FLEX_CAPACITY_MWH = 400.0       # 4-hour storage / shiftable industrial energy buffer
 FLEX_INITIAL_SOC_MWH = 200.0    # Mid-point neutral start & end-of-day requirement (SoC_24 == SoC_0)
@@ -52,7 +52,11 @@ SPIKE_PRICE_THRESHOLD = 150.0
 BOOTSTRAP_SAMPLES = 2000
 
 # ----------------------------------------------------------------------------- Gemini 4 (google-genai >= 3.5.0)
-GEMINI_REASONING_MODEL = "gemini-4-hydrogen"   # GA on v1 Interactions API
+GEMINI_REASONING_MODEL = "gemini-4-hydrogen"   # GA on v1 Interactions API (primary memo writer)
+# Ordered failover for the memo writer: (model, timeout ms). A busy primary (429 / 503 / timeout) hands over to the
+# lighter model so the morning note is still written by an LLM and checked by the same guardrails.
+# (model, timeout ms, attempts): transient 503s / timeouts on the fallback are retried with a short backoff.
+GEMINI_REASONING_MODELS = (("gemini-4-hydrogen", 15_000, 1), ("gemini-3.5-flash-lite", 30_000, 4))
 GEMINI_DECISION_MODEL = "gemini-decision-1"    # v1beta Decisions API (0 output tokens)
 
 # ----------------------------------------------------------------------------- palette (colourblind-safe)

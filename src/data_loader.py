@@ -5,7 +5,7 @@ Resolution order:
 2. ``kagglehub.dataset_download`` (copied into ``data/raw/``);
 3. Direct HTTPS download from the public Kaggle API v1 zip endpoint.
 
-The loaded frame is validated against the forensic contract (76 columns, hourly UTC grid).
+The loaded frame is validated against its structural contract (76 columns, hourly UTC grid).
 """
 from __future__ import annotations
 
