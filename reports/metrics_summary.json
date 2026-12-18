@@ -6,7 +6,7 @@
     "generated_utc": "2026-12-18T09:37:50Z",
     "seed": 42,
     "cutoff": "D-1 10:00 Europe/Berlin",
-    "holdout": "2025 (8,760 h), quarterly expanding refits, 48 h embargo"
+    "holdout": "2025 (8,760 h), quarterly expanding refits: each refit also trains on the 2025 hours before its quarter, with a 48 h embargo"
   },
   "headline_kpis": {
     "demand_mae_mw": 1117.2193909347595,
@@ -37,15 +37,20 @@
     "pillar1_ml_uplift_ci95_low_eur": 1102847.430696134,
     "naive_oracle_capture_pct": 87.73642230704802,
     "pillar1_cycles": 598.0915457572897,
-    "pillar2_dynamic_uplift_eur": 855679.5486108046,
-    "pillar2_static_tau_eur": 628968.055911277,
+    "pillar2_dynamic_uplift_eur": 856712.2294699524,
+    "pillar2_static_tau_eur": 627935.3750521292,
     "ml_alpha_total_eur": 2811555.2420474687,
     "nonpositive_hours_2025": 654,
     "negative_hours_2025": 576,
     "mean_price_2025": 89.32,
     "min_price_2025": -250.32,
     "max_price_2025": 583.4,
-    "test_hours_2025": 8760
+    "test_hours_2025": 8760,
+    "pillar1_ml_uplift_net_wear_eur": 1321073.7231975794,
+    "pillar2_static_tau": 0.7038102413148825,
+    "pillar2_saving_vs_naive_d7_bid_eur": 7408899.294209922,
+    "ml_alpha_single_reference_gross_eur": 8735806.931735309,
+    "ml_alpha_single_reference_net_wear_eur": 8729973.017407501
   },
   "data": {
     "raw_rows": 61369,
@@ -170,7 +175,11 @@
       }
     },
     "national_mean_load_mw": 55568.25,
-    "national_mean_load_all_years_mw": 55308.89
+    "national_mean_load_all_years_mw": 55308.89,
+    "D4_warmup_backfilled_hours": {
+      "carbon_price_usd": 25,
+      "gas_price_usd": 30
+    }
   },
   "econometrics": {
     "stationarity": [
@@ -1217,10 +1226,15 @@
       "annual_saving_eur": 1484647.6045220816,
       "saving_pct_of_penalty": 31.187069042280086,
       "mean_tau": 0.7021853865863444,
-      "static_tau_saving_eur": 628968.055911277,
-      "dynamic_regime_uplift_eur": 855679.5486108046,
-      "dynamic_share_of_saving_pct": 57.635195450051185,
+      "static_tau": 0.7038102413148825,
+      "static_tau_source": "2024 realised cost structure, fixed before the test year",
+      "static_tau_saving_eur": 627935.3750521292,
+      "dynamic_regime_uplift_eur": 856712.2294699524,
+      "dynamic_share_of_saving_pct": 57.70475275482858,
       "tau_share_above_median": 0.8728310502283105,
+      "reference_bid": "P50 of the same load forecast",
+      "annual_penalty_naive_d7_bid_eur": 10684710.591771122,
+      "annual_saving_vs_naive_d7_bid_eur": 7408899.294209922,
       "bootstrap_ci95": [
         1143652.1122935123,
         1845721.0242367839
@@ -1660,10 +1674,29 @@
     },
     "combined_annual_value_eur": 15298814.376973847,
     "ml_alpha_vs_naive_desk_eur": 2811555.2420474687,
+    "ml_alpha_reference_note": "two references: battery vs the D-7 price plan, hedge vs the P50 bid",
+    "ml_alpha_components": {
+      "battery_uplift_vs_d7_price_plan_eur": 1326907.637525387,
+      "battery_uplift_vs_d7_price_plan_net_wear_eur": 1321073.7231975794,
+      "hedge_saving_vs_p50_bid_eur": 1484647.6045220816,
+      "wear_cost_eur_mwh_per_leg": 0.5,
+      "references": "battery: same MILP on the D-7 price; hedge: P50 bid of the same load forecast"
+    },
+    "ml_alpha_single_reference": {
+      "reference": "one D-7 desk: D-7 price for the battery plan, D-7 load for the bid",
+      "gross_eur": 8735806.931735309,
+      "net_wear_eur": 8729973.017407501,
+      "by_wear_cost_eur": {
+        "0.5": 8729973.017407501,
+        "5": 8823714.571536805,
+        "10": 8858966.720876295
+      }
+    },
     "combined_net_wear_range_eur": [
       11250535.323143607,
       15049176.166570803
     ],
+    "combined_net_wear_base_eur": 15049176.166570803,
     "asset": {
       "power_mw": 100.0,
       "capacity_mwh": 400.0,
@@ -1755,52 +1788,52 @@
     "price_reconstruction_max_abs_err": 4.902744876744691e-13
   },
   "gemini": {
-    "served_from": "live_api",
+    "served_from": "verified_cache",
     "all_live": true,
     "days": {
       "solar_negative_cliff": {
         "date": "2025-05-11",
         "mode": "live_gemini",
         "guardrails_passed": true,
-        "checks_passed": 14,
-        "checks_total": 14,
+        "checks_passed": 15,
+        "checks_total": 15,
         "reasoning_model_used": "gemini-3.5-flash-lite",
         "regime": "opportunistic_flex",
-        "tail_risk": 1.221379475672847,
-        "headline": "Solar Negative Cliff Drives Deep Midday Charging and Evening Peak Discharge"
+        "tail_risk": 1.3957216740704739,
+        "headline": "Desk Note: Solar Negative Cliff and Opportunistic Flex Execution for 2025-05-11"
       },
       "winter_dunkelflaute_peak": {
         "date": "2025-01-20",
         "mode": "live_gemini",
         "guardrails_passed": true,
-        "checks_passed": 14,
-        "checks_total": 14,
+        "checks_passed": 15,
+        "checks_total": 15,
         "reasoning_model_used": "gemini-3.5-flash-lite",
         "regime": "scarcity_protocol",
-        "tail_risk": 2.5635157677740232,
-        "headline": "Scarcity Protocol Active: Winter Dunkelflaute Driving Peak Prices and Tight Reserves"
+        "tail_risk": 2.513067338345483,
+        "headline": "Winter Dunkelflaute Scarcity Protocol Active: Extreme Residual Load and Tight Margins"
       },
       "high_wind_export_surge": {
         "date": "2025-10-24",
         "mode": "live_gemini",
         "guardrails_passed": true,
-        "checks_passed": 14,
-        "checks_total": 14,
+        "checks_passed": 15,
+        "checks_total": 15,
         "reasoning_model_used": "gemini-3.5-flash-lite",
         "regime": "opportunistic_flex",
-        "tail_risk": 1.1398563867776823,
-        "headline": "High Wind Export Surge Triggers Opportunistic Flex Strategy on Negative Midday Prices"
+        "tail_risk": 0.8373402673056958,
+        "headline": "Morning Desk Note: High Wind Export Surge Driving Opportunistic Flex and Negative Pricing"
       },
       "german_brueckentag": {
         "date": "2025-05-02",
         "mode": "live_gemini",
         "guardrails_passed": true,
-        "checks_passed": 14,
-        "checks_total": 14,
+        "checks_passed": 15,
+        "checks_total": 15,
         "reasoning_model_used": "gemini-3.5-flash-lite",
         "regime": "opportunistic_flex",
-        "tail_risk": 1.9388036838356977,
-        "headline": "German Brueckentag Morning Desk Note: Opportunistic Flex Strategy Active"
+        "tail_risk": 1.8926531877247523,
+        "headline": "Desk Note: German Brueckentag Opportunistic Flex Execution with Solar Negative Pricing and Evening Spikes"
       }
     },
     "all_guardrails_passed": true,
@@ -1850,5 +1883,35 @@
       "nwp_stress": 0.6,
       "total": 219.2
     }
-  }
+  },
+  "holdout_refits": [
+    {
+      "quarter": "2025 Q1",
+      "val_start": "2025-01-01",
+      "train_last_delivery_day": "2024-12-29",
+      "train_hours_from_test_year": 0,
+      "gap_hours_utc": 48.0
+    },
+    {
+      "quarter": "2025 Q2",
+      "val_start": "2025-04-01",
+      "train_last_delivery_day": "2025-03-29",
+      "train_hours_from_test_year": 2112,
+      "gap_hours_utc": 47.0
+    },
+    {
+      "quarter": "2025 Q3",
+      "val_start": "2025-07-01",
+      "train_last_delivery_day": "2025-06-28",
+      "train_hours_from_test_year": 4295,
+      "gap_hours_utc": 48.0
+    },
+    {
+      "quarter": "2025 Q4",
+      "val_start": "2025-10-01",
+      "train_last_delivery_day": "2025-09-28",
+      "train_hours_from_test_year": 6503,
+      "gap_hours_utc": 48.0
+    }
+  ]
 }

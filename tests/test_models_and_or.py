@@ -126,6 +126,30 @@ def test_dispatch_and_alpha_reporting():
     cycles = [p1["wear_sensitivity"][k]["equivalent_full_cycles"] for k in ("0.5", "5", "10")]
     assert cycles[0] >= cycles[1] >= cycles[2]                                  # more wear -> fewer cycles
     assert p2["dynamic_regime_uplift_eur"] == pytest.approx(p2["annual_saving_eur"] - p2["static_tau_saving_eur"])
+    # the static benchmark tau is fixed from 2024 prices, not from the 2025 mean of the dynamic tau
+    assert p2["static_tau_source"].startswith("2024") and p2["static_tau"] != pytest.approx(p2["mean_tau"], abs=1e-6)
+    comp, single = m["financials"]["ml_alpha_components"], m["financials"]["ml_alpha_single_reference"]
+    assert m["financials"]["ml_alpha_vs_naive_desk_eur"] == pytest.approx(
+        comp["battery_uplift_vs_d7_price_plan_eur"] + comp["hedge_saving_vs_p50_bid_eur"])
+    assert single["gross_eur"] == pytest.approx(p1["ml_uplift_vs_naive_eur"] + p2["annual_saving_vs_naive_d7_bid_eur"])
+    assert single["net_wear_eur"] < single["gross_eur"]
+
+
+def test_static_tau_is_fixed_from_the_year_before_the_test():
+    """Audit 01 P1(c): the static benchmark must not borrow the evaluated year; it comes from 2024 prices alone."""
+    from src.config import CLEAN_DATA_PATH
+    from src.decision_engine import ex_ante_static_tau
+
+    if not CLEAN_DATA_PATH.exists():
+        pytest.skip("clean dataset not built yet")
+    clean = pd.read_parquet(CLEAN_DATA_PATH)
+    y = clean["ts_local"].dt.year
+    tau_2024 = ex_ante_static_tau(clean.loc[y == 2024, "price_eur_mwh"].to_numpy())
+    shifted = clean.loc[y == 2025, "price_eur_mwh"].to_numpy() * 3.0      # any 2025 change leaves the 2024 tau alone
+    assert ex_ante_static_tau(clean.loc[y == 2024, "price_eur_mwh"].to_numpy()) == tau_2024
+    assert ex_ante_static_tau(shifted) != tau_2024
+    _, m = _artifacts()
+    assert m["financials"]["pillar2_quantile_hedge"]["static_tau"] == pytest.approx(tau_2024)
 
 
 # ----------------------------------------------------------------------------- Engine 4 (Gemini) contracts
@@ -134,15 +158,18 @@ def _synthetic_packet():
 
     blocks = [BlockSummary(block=b, load_p10_mw=900, load_p50_mw=1000, load_p90_mw=1100, price_p10_eur_mwh=-20,
                            price_p50_eur_mwh=40, price_p90_eur_mwh=90, max_prob_nonpositive_price=0.6,
-                           max_prob_spike_gt150=0.05, mean_hedge_tau=0.4, flex_net_mw=f)
-              # a physical block plan: charge through the solar block, discharge into the evening peak
-              for b, f in zip(["00-06", "06-10", "10-16", "16-21", "21-24"], [0.0, 0.0, 30.0, -35.0, 0.0])]
+                           max_prob_spike_gt150=0.05, mean_hedge_tau=0.4, flex_net_mw=f, hours=h)
+              # a physical plan: charge 11-13h through the solar block, discharge 19-20h into the evening peak
+              for b, f, h in zip(["00-06", "06-10", "10-16", "16-21", "21-24"], [0.0, 0.0, 30.0, -33.1, 0.0], [6, 4, 6, 5, 3])]
+    plan = [0.0] * 24
+    plan[11] = plan[12] = plan[13] = 60.0
+    plan[19] = plan[20] = -82.8        # 180 MWh in x 0.959 x 0.959 = 165.6 MWh out: the day ends at the start level
     return DayTradingContextPacket(
         delivery_date="2025-05-11", scenario="solar_negative_cliff", portfolio_mean_mw=1000, flex_power_mw=100,
         blocks=blocks, max_prob_negative_price=0.6, max_prob_scarcity_spike=0.05, srmc_gas_eur=80.0,
         residual_load_min_gw=-5.0, residual_load_max_gw=40.0, solar_peak_gw=45.0, wind_mean_gw=10.0,
         price_anchor_7d_eur_mwh=60.0, top_shap_drivers=[ShapDriver(feature="residual_load_forecast_mw", contribution_eur_mwh=-30.0)],
-        milp=MilpSchedule(charge_hours=[11, 12, 13], discharge_hours=[19, 20], expected_gain_eur=12000.0),
+        milp=MilpSchedule(charge_hours=[11, 12, 13], discharge_hours=[19, 20], expected_gain_eur=12000.0, hourly_net_mw=plan),
     )
 
 
@@ -192,7 +219,7 @@ def test_scarcity_cap_guardrail_and_desk_prose():
     p = _synthetic_packet()
     p.blocks[3] = BlockSummary(block="16-21", load_p10_mw=1200, load_p50_mw=1300, load_p90_mw=1400, price_p10_eur_mwh=150,
                                price_p50_eur_mwh=230, price_p90_eur_mwh=322.12, max_prob_nonpositive_price=0.0,
-                               max_prob_spike_gt150=0.95, mean_hedge_tau=0.80, flex_net_mw=-35.0)
+                               max_prob_spike_gt150=0.95, mean_hedge_tau=0.80, flex_net_mw=-33.1, hours=5)
     memo = deterministic_memo(p, deterministic_risk_gate(p))
     order = next(o for o in memo.block_orders if o.block == "16-21")
     assert order.action == "BUY_UPPER_QUANTILE" and order.limit_price_cap_eur_mwh == 4000.0
@@ -206,36 +233,63 @@ def test_scarcity_cap_guardrail_and_desk_prose():
 
 
 # ----------------------------------------------------------------------------- Pass 2 regression tests
-def test_guardrails_reject_energy_infeasible_block_plan():
-    """F01: +100 MW in every block is within the power rating but would push SoC to ~775 MWh of a 400 MWh battery."""
+def test_guardrails_reject_energy_infeasible_plans():
+    """F01 / audit 01 P1(d): the energy checks run hour by hour on the MILP plan, and the memo's block values must
+    match that plan within 1 MW, so a block-average story cannot hide an infeasible schedule."""
     from src.gemini_advisor import deterministic_memo, deterministic_risk_gate, energy_checks, verify_trading_memo_guardrails
 
     p = _synthetic_packet()
     memo = deterministic_memo(p, deterministic_risk_gate(p)).model_dump()
     assert verify_trading_memo_guardrails(memo, p)["passed"]
     for o in memo["block_orders"]:
-        o["flex_dispatch_mw"] = 100.0
-    audit = verify_trading_memo_guardrails(memo, p)
-    failed = {c["check"] for c in audit["checks"] if not c["passed"]}
-    assert not audit["passed"]
+        o["flex_dispatch_mw"] = 100.0             # within the power rating, far from the plan
+    failed = {c["check"] for c in verify_trading_memo_guardrails(memo, p)["checks"] if not c["passed"]}
+    assert "flex_consistent_with_milp_schedule" in failed and "flex_dispatch_within_power_limit" not in failed
+    memo = deterministic_memo(p, deterministic_risk_gate(p)).model_dump()
+    memo["block_orders"][2]["flex_dispatch_mw"] += 1.5   # 1.5 MW off one block average is already a drift
+    assert not verify_trading_memo_guardrails(memo, p)["passed"]
+    # an hourly plan that charges flat out all day breaks both energy checks
+    bad = p.model_copy(deep=True)
+    bad.milp.hourly_net_mw = [100.0] * 24
+    failed = {c["check"] for c in verify_trading_memo_guardrails(memo, bad)["checks"] if not c["passed"]}
     assert {"flex_state_of_charge_within_capacity", "flex_daily_energy_balance"} <= failed
-    assert "flex_dispatch_within_power_limit" not in failed  # the power limit alone could not catch it
-    # with the asset switched off, any non-zero dispatch breaks the power limit
-    assert not energy_checks([1.0, 0, 0, 0, 0], [6, 4, 6, 5, 3], 0.0)["flex_daily_energy_balance"][0]
+    # a packet without an hourly plan cannot be certified; with the asset switched off any dispatch fails
+    assert not any(ok for ok, _ in energy_checks([], 100.0).values())
+    assert not energy_checks([1.0] + [0.0] * 23, 0.0)["flex_state_of_charge_within_capacity"][0]
 
 
-def test_milp_block_summaries_are_energy_feasible_every_day():
-    """F01: the block averages of the real 2025 MILP plans pass the energy checks on all 365 days (DST days included)."""
-    from src.gemini_advisor import BLOCKS, energy_checks
+def test_milp_hourly_plans_are_feasible_every_day():
+    """The real 2025 MILP plans, rounded to 0.1 MW as in the packet, pass the hourly checks on all 365 days."""
+    from src.gemini_advisor import energy_checks
 
     pred, _ = _artifacts()
     for day, g in pred.groupby("delivery_date"):
-        flex, hours = [], []
-        for _, a, b in BLOCKS:
-            x = g[(g["hour_local"] >= a) & (g["hour_local"] < b)]
-            flex.append(round(float(x["bess_net_grid_mw"].mean()), 1))
-            hours.append(len(x))
-        assert all(ok for ok, _ in energy_checks(flex, hours, FLEX_POWER_MW).values()), (day, flex)
+        plan = [round(float(v), 1) + 0.0 for v in g.sort_values("ts_utc")["bess_net_grid_mw"]]
+        assert len(plan) in (23, 24, 25)
+        assert all(ok for ok, _ in energy_checks(plan, FLEX_POWER_MW).values()), day
+
+
+def test_guardrails_reject_invented_figures_in_the_prose():
+    """Audit 01 P1(d): a figure that matches nothing in the packet, the risk gate or the orders fails the memo,
+    wherever it sits (headline included); rounding to the written precision is accepted."""
+    from src.gemini_advisor import deterministic_memo, deterministic_risk_gate, verify_trading_memo_guardrails
+
+    p = _synthetic_packet()
+    gate = deterministic_risk_gate(p)
+    good = deterministic_memo(p, gate).model_dump()
+    assert verify_trading_memo_guardrails(good, p, gate)["passed"]
+    for invented in ["Expected value EUR 52,000.", "Peak EUR 987/MWh.", "Spike risk 63%.", "Buy 1,234 MW.", "Worth EUR 1.9m.",
+                     "Wind 12.7 GW."]:
+        memo = json.loads(json.dumps(good))
+        memo["headline"] += " " + invented
+        audit = verify_trading_memo_guardrails(memo, p, gate)
+        failed = {c["check"]: c["detail"] for c in audit["checks"] if not c["passed"]}
+        assert set(failed) == {"numbers_in_prose_traceable_to_packet"}, (invented, failed)
+    for quoted in ["Plan value EUR 12,000.", "Solar peaks at 45 GW, P90 EUR 90/MWh.", "Charge 11-13h, risk level 2 of 3.",
+                   "Ceiling EUR 4,000/MWh; 60% chance of a non-positive price."]:
+        memo = json.loads(json.dumps(good))
+        memo["headline"] += " " + quoted
+        assert verify_trading_memo_guardrails(memo, p, gate)["passed"], quoted
 
 
 def test_schema_rejects_unknown_action_and_non_finite_numbers():

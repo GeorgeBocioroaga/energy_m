@@ -39,9 +39,9 @@ from src.decision_engine import ASSET, solve_daily_dispatch  # noqa: E402
 from typing import get_args  # noqa: E402
 
 from src.gemini_advisor import (  # noqa: E402
-    BLOCKS, CURTAILMENT_GUARD_PROB, DAILY_BALANCE_TOL, DECISION_QUESTIONS_TEMPLATE, RAW_PROBABILITY, REGIME_NAMES,
-    SCARCITY_MIN_CAP, SNAKE_CASE, SOC_AGGREGATION_TOL, START_SOC_HOURS, STORAGE_HOURS, SYSTEM_INSTRUCTION_TEMPLATE,
-    BlockOrder, ProcurementAdvisoryMemo,
+    BLOCKS, CURTAILMENT_GUARD_PROB, DECISION_QUESTIONS_TEMPLATE, FLEX_MATCH_TOL_MW, HOURLY_ROUNDING_MWH_PER_H,
+    RAW_PROBABILITY, REGIME_NAMES, SCARCITY_MIN_CAP, SNAKE_CASE, START_SOC_HOURS, STORAGE_HOURS,
+    SYSTEM_INSTRUCTION_TEMPLATE, TRACE_CONSTANTS, BlockOrder, ProcurementAdvisoryMemo,
 )
 
 WEAR_GRID = (0.5, 5.0, 10.0)
@@ -50,9 +50,9 @@ CHECK_LABELS = {
     "all_five_blocks_present": "One order for each of the 5 blocks",
     "quantile_tau_in_[0.10,0.90]": "Quantile τ within [0.10, 0.90]",
     "flex_dispatch_within_power_limit": f"Flex dispatch within ±{C.FLEX_POWER_MW:,.0f} MW",
-    "flex_state_of_charge_within_capacity": "Block plan keeps the battery between empty and full",
-    "flex_daily_energy_balance": "Battery back to its start level by the end of the day",
-    "flex_consistent_with_milp_schedule": "Flex dispatch follows the MILP schedule",
+    "flex_state_of_charge_within_capacity": "Hourly plan keeps the battery between empty and full",
+    "flex_daily_energy_balance": "Hourly plan brings the battery back to its start level",
+    "flex_consistent_with_milp_schedule": "Block flex values match the hourly plan (±1 MW)",
     "limit_price_in_EPEX_[-500,4000]": "Limit price inside EPEX [−500, 4,000] €/MWh",
     "volume_within_conformal_band_+-15%": "Volume inside the conformal load band (±15%)",
     "limit_cap_above_block_P10": "Limit price above block P10",
@@ -60,6 +60,7 @@ CHECK_LABELS = {
     "no_snake_case_identifiers_in_prose": "No code identifiers in the prose",
     "no_raw_decimal_probabilities_in_prose": "Probabilities written as percentages",
     "risk_level_in_[0,3]": "Risk level within 0-3",
+    "numbers_in_prose_traceable_to_packet": "Every figure in the prose traces to the packet",
 }
 
 OUT_PATH = C.DELIVERABLES_DIR / "Interactive_Energy_Trading_Gemini_Simulator.html"
@@ -164,7 +165,8 @@ def build_payload() -> tuple[dict, dict, dict]:
                     "regimes": list(get_args(ProcurementAdvisoryMemo.model_fields["market_regime"].annotation))},
         "blocks": [list(b) for b in BLOCKS],
         "storage_hours": STORAGE_HOURS, "start_soc_hours": START_SOC_HOURS,
-        "soc_tol": SOC_AGGREGATION_TOL, "balance_tol": DAILY_BALANCE_TOL,
+        "hourly_tol_mwh": HOURLY_ROUNDING_MWH_PER_H, "flex_match_tol_mw": FLEX_MATCH_TOL_MW,
+        "trace_constants": TRACE_CONSTANTS, "roundtrip_eff": C.FLEX_ROUNDTRIP_EFF,
     }
     if not np.allclose(pred["price_dispatch_signal"], pred["price_q50"]):
         data["psig"] = r2(pred["price_dispatch_signal"])
@@ -566,9 +568,14 @@ function renderBriefing(b, origin) {
   document.getElementById('checks').innerHTML = auditRes.checks.map(c =>
     `<tr><td>${esc(c.label || M.check_labels[c.check] || c.check)}</td><td class="${c.passed ? 'pos' : 'neg'}">${c.passed ? 'PASS' : 'FAIL'}</td></tr>`).join('');
 }
+const REFERENCE = {base: 1000, pow: 100, mult: 1.0, strat: 'ai'};
 function showCached() {
   const b = G.briefings[state.scen];
-  renderBriefing(b, `Briefing prepared ${b.generated_utc.slice(0, 10)}`);
+  const atRef = state.base === REFERENCE.base && state.pow === REFERENCE.pow && state.mult === REFERENCE.mult &&
+                state.strat === REFERENCE.strat && state.wear === M.wear_default;
+  renderBriefing(b, atRef ? `Saved briefing, prepared ${b.generated_utc.slice(0, 10)}`
+    : `Saved briefing for the reference settings (1,000 MW book, 100 MW / 400 MWh battery, AI strategy, ` +
+      `wear €${M.wear_default}/MWh, penalty ×1.0): it does not follow the current controls`);
 }
 
 // Deterministic guardrails -- JavaScript port of verify_trading_memo_guardrails()
@@ -582,15 +589,66 @@ function schemaValid(m) {
     Array.isArray(m.block_orders) && m.block_orders.every(o => !!o && typeof o === 'object' && ALLOWED_BLOCKS.has(o.block) &&
       ALLOWED_ACTIONS.has(o.action) && ORDER_NUMBERS.every(k => num(o[k])) && str(o.rationale) && o.rationale.length > 0);
 }
-const BLOCK_HOURS = Object.fromEntries(M.blocks.map(([n, a, b]) => [n, b - a]));
-function energyChecks(flex, hours, flexLimit) {
-  // SoC path if each block's average dispatch were held flat; tolerances cover the intra-block MILP profile
-  const cap = M.storage_hours * flexLimit, s0 = M.start_soc_hours * flexLimit, tol = M.soc_tol * cap;
-  let soc = s0, lo = s0, hi = s0;
-  flex.forEach((f, j) => { soc += (f > 0 ? f * M.eta : f / M.eta) * hours[j]; lo = Math.min(lo, soc); hi = Math.max(hi, soc); });
-  return {soc: lo >= -tol - 1e-9 && hi <= cap + tol + 1e-9, balance: Math.abs(soc - s0) <= M.balance_tol * cap + 1e-9};
+function energyChecks(plan, flexLimit) {
+  // hour-by-hour SoC of the MILP plan; the only tolerance covers the 0.1 MW display rounding of the hourly values
+  if (!Array.isArray(plan) || !plan.length) return {soc: false, balance: false};
+  const cap = M.storage_hours * flexLimit, s0 = M.start_soc_hours * flexLimit, tol = M.hourly_tol_mwh * plan.length;
+  let soc = s0, lo = Infinity, hi = -Infinity;
+  plan.forEach(f => { soc += f > 0 ? f * M.eta : f / M.eta; lo = Math.min(lo, soc); hi = Math.max(hi, soc); });
+  const power = plan.every(f => Math.abs(f) <= flexLimit + 0.05 + 1e-9);
+  return {soc: power && lo >= -tol - 1e-9 && hi <= cap + tol + 1e-9, balance: Math.abs(soc - s0) <= tol + 1e-9};
 }
-function guardrails(memo, packet, flexLimit) {
+function planBlockMeans(packet) {
+  const plan = (packet.milp && packet.milp.hourly_net_mw) || [], out = {};
+  if (plan.length !== packet.blocks.reduce((t, b) => t + b.hours, 0)) {
+    packet.blocks.forEach(b => { out[b.block] = b.flex_net_mw; }); return out;
+  }
+  let i = 0;
+  packet.blocks.forEach(b => { const c = plan.slice(i, i + b.hours); out[b.block] = c.length ? c.reduce((t, v) => t + v, 0) / c.length : 0; i += b.hours; });
+  return out;
+}
+// Numbers in the prose: the JavaScript twin of untraceable_numbers() in src/gemini_advisor.py
+const NUMBER_TOKEN = /(?<![\w.,])([-\u2212+])?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)([km](?![A-Za-z]))?(?:\s?(million|thousand|bn|billion)\b)?/g;
+const MULT = {k: 1e3, m: 1e6, thousand: 1e3, million: 1e6, bn: 1e9, billion: 1e9};
+function numericLeaves(o, out = []) {
+  if (o === null || o === undefined || typeof o === 'boolean') return out;
+  if (typeof o === 'number') { if (Number.isFinite(o)) out.push(o); return out; }
+  if (Array.isArray(o)) { o.forEach(v => numericLeaves(v, out)); return out; }
+  if (typeof o === 'object') { Object.values(o).forEach(v => numericLeaves(v, out)); }
+  return out;
+}
+function traceableValues(packet, memo, gate) {
+  const base = numericLeaves(packet).concat(numericLeaves(gate || {}), M.trace_constants);
+  numericLeaves((memo.block_orders || []).map(o => { const c = Object.assign({}, o); delete c.rationale; return c; }), base);
+  const power = +packet.flex_power_mw || 0;
+  base.push(M.storage_hours * power, M.start_soc_hours * power);
+  packet.blocks.forEach(b => base.push(b.price_p90_eur_mwh - b.price_p10_eur_mwh, b.load_p90_mw - b.load_p10_mw));
+  const milp = packet.milp || {}, plan = milp.hourly_net_mw || [];
+  base.push(plan.filter(f => f > 0).reduce((t, f) => t + f, 0), -plan.filter(f => f < 0).reduce((t, f) => t + f, 0),
+            (milp.charge_hours || []).length, (milp.discharge_hours || []).length);
+  (String(packet.delivery_date || '').match(/\d+/g) || []).forEach(x => base.push(+x));
+  const v = base.map(Math.abs);
+  return v.concat(v.filter(x => x <= 1).map(x => x * 100), v.map(x => x * 1000), v.map(x => x / 1000));
+}
+function untraceableNumbers(texts, allowed) {
+  const bad = new Set();
+  for (const txt of texts.map(String)) {
+    for (const m of txt.matchAll(NUMBER_TOKEN)) {
+      const raw = m[2], x = +raw.replace(/,/g, ''), end = m.index + m[0].length;
+      const scale = (MULT[m[3]] || 1) * (MULT[m[4]] || 1);
+      const unit = /^\s*(?:%|percent|\/MWh|MWh|MW|GW|EUR|\u20ac)/.test(txt.slice(end, end + 8)) ||
+                   /(?:EUR|\u20ac)\s*$/.test(txt.slice(Math.max(0, m.index - 6), m.index));
+      const decimals = raw.includes('.') ? raw.split('.')[1].length : 0;
+      if (!(unit || decimals || scale !== 1 || x > 24)) continue;
+      const digits = raw.replace(/,/g, '');
+      const zeros = (!decimals && x >= 1000) ? Math.min(digits.length - digits.replace(/0+$/, '').length, 2) : 0;
+      const tol = 0.5 * Math.pow(10, zeros - decimals) * scale + 1e-9;
+      if (!allowed.some(a => Math.abs(a - x * scale) <= tol)) bad.add(m[0].trim());
+    }
+  }
+  return [...bad].sort();
+}
+function guardrails(memo, packet, flexLimit, gate) {
   const checks = [], add = (check, passed, label) => checks.push({check, passed: !!passed, label});
   const okSchema = schemaValid(memo);
   add('pydantic_schema_valid', okSchema);
@@ -602,13 +660,11 @@ function guardrails(memo, packet, flexLimit) {
   // exact asset limit: at 0 MW any non-zero dispatch fails
   add('flex_dispatch_within_power_limit', orders.every(o => Math.abs(o.flex_dispatch_mw) <= flexLimit + 1e-9),
       `Flex dispatch within ±${flexLimit} MW`);
-  const names = M.blocks.map(b => b[0]).filter(n => blocks[n]);
-  const byBlock = Object.fromEntries(orders.map(o => [o.block, o.flex_dispatch_mw]));
-  const en = energyChecks(names.map(n => byBlock[n] || 0), names.map(n => blocks[n].hours || BLOCK_HOURS[n]), flexLimit);
-  add('flex_state_of_charge_within_capacity', en.soc, `Block plan keeps the battery between 0 and ${(M.storage_hours * flexLimit).toLocaleString('en-US')} MWh`);
+  const en = energyChecks((packet.milp || {}).hourly_net_mw, flexLimit), means = planBlockMeans(packet);
+  add('flex_state_of_charge_within_capacity', en.soc, `Hourly plan keeps the battery between 0 and ${(M.storage_hours * flexLimit).toLocaleString('en-US')} MWh`);
   add('flex_daily_energy_balance', en.balance);
-  add('flex_consistent_with_milp_schedule', orders.every(o => !blocks[o.block] ||
-      Math.abs(o.flex_dispatch_mw - blocks[o.block].flex_net_mw) <= Math.max(15, 0.25 * flexLimit)));
+  add('flex_consistent_with_milp_schedule', orders.every(o => !(o.block in means) ||
+      Math.abs(o.flex_dispatch_mw - means[o.block]) <= M.flex_match_tol_mw + 1e-9));
   add('limit_price_in_EPEX_[-500,4000]', orders.every(o => o.limit_price_cap_eur_mwh >= M.epex_min && o.limit_price_cap_eur_mwh <= M.epex_max));
   let vol = true, cap = true;
   for (const o of orders) { const b = blocks[o.block]; if (!b) continue;
@@ -623,6 +679,8 @@ function guardrails(memo, packet, flexLimit) {
   add('no_snake_case_identifiers_in_prose', prose.every(t => !(String(t).match(new RegExp(M.snake_re)))));
   add('no_raw_decimal_probabilities_in_prose', prose.every(t => !(String(t).match(new RegExp(M.rawp_re)))));
   add('risk_level_in_[0,3]', memo.risk_level >= 0 && memo.risk_level <= 3);
+  const stray = untraceableNumbers(prose, traceableValues(packet, memo, gate));
+  add('numbers_in_prose_traceable_to_packet', !stray.length, stray.length ? 'Figures not in the packet: ' + stray.slice(0, 6).join(', ') : '');
   return {passed: checks.every(c => c.passed), checks};
 }
 
@@ -652,7 +710,8 @@ function whatIfPacket(st = snapshot()) {
   p.portfolio_mean_mw = st.base; p.flex_power_mw = st.pow;
   p.milp = {charge_hours: idx.filter(i => plan[i] * k > 1e-3).map(i => D.hour[i]),
             discharge_hours: idx.filter(i => plan[i] * k < -1e-3).map(i => D.hour[i]),
-            expected_gain_eur: Math.round(idx.reduce((t, i) => t - plan[i] * k * sig[i], 0)) || 0};
+            expected_gain_eur: Math.round(idx.reduce((t, i) => t - plan[i] * k * sig[i], 0)) || 0,
+            hourly_net_mw: idx.map(i => r(plan[i] * k, 1))};
   p.what_if = {strategy_mode: STRAT[st.strat].name, battery_power_mw: st.pow, battery_energy_mwh: M.storage_hours * st.pow,
                wear_cost_eur_mwh: st.wear, imbalance_penalty_multiplier: st.mult};
   if (st.strat === 'static') p.what_if.static_tau = st.tau;
@@ -751,13 +810,13 @@ async function runLive() {
       if (notes.length) errs.push('failover: ' + notes.join('; ') + ` → answered by ${used}`);
       if (!current()) return;
       let memo = null; try { memo = JSON.parse(interactionText(r)); } catch (e) { memo = null; }
-      const res = guardrails(memo, packet, snap.pow);
+      const g = gate || Object.assign({}, fallbackGate, {source: fallbackGate.source + ' (cached; live decisions unavailable)'});
+      const res = guardrails(memo, packet, snap.pow, g);
       if (!schemaValid(memo)) {
         showCached();
         st.textContent = 'Live memo REJECTED: the reply does not match the memo schema. Showing the cached briefing for this day.';
         return;
       }
-      const g = gate || Object.assign({}, fallbackGate, {source: fallbackGate.source + ' (cached; live decisions unavailable)'});
       renderBriefing({mode: 'live_gemini', reasoning_model_used: used, risk_gate: g, memo, guardrail_audit: res}, 'Live what-if');
       st.textContent = res.passed ? `Live memo from ${used} received and checked against the EPEX guardrails.`
                                   : 'Live memo received but REJECTED by the guardrails — do not execute; the cached briefing remains the reference.';
@@ -802,9 +861,9 @@ function init() {
   }
   const first = Object.keys(M.iconic)[0];
   state.scen = first; state.week0 = weekStartFor(M.iconic[first]); document.getElementById('date').value = M.iconic[first];
-  const bind = (id, key, parse) => document.getElementById(id).addEventListener('input', e => { invalidateLive(); state[key] = parse(e.target.value); setLabels(); recompute(); });
+  const bind = (id, key, parse) => document.getElementById(id).addEventListener('input', e => { invalidateLive(); state[key] = parse(e.target.value); setLabels(); recompute(); if (plotlyReady) showCached(); });
   bind('base', 'base', Number); bind('pow', 'pow', Number); bind('mult', 'mult', Number); bind('tau', 'tau', Number); bind('wear', 'wear', Number);
-  document.querySelectorAll('#strategies button').forEach(b => b.addEventListener('click', () => { invalidateLive(); state.strat = b.dataset.s; setLabels(); recompute(); }));
+  document.querySelectorAll('#strategies button').forEach(b => b.addEventListener('click', () => { invalidateLive(); state.strat = b.dataset.s; setLabels(); recompute(); if (plotlyReady) showCached(); }));
   iconic.addEventListener('change', e => { invalidateLive(); const k = e.target.value; state.week0 = weekStartFor(M.iconic[k]); state.scen = k; scen.value = k;
     document.getElementById('date').value = M.iconic[k]; showCached(); recompute(); });
   document.getElementById('date').addEventListener('change', e => { invalidateLive(); if (e.target.value) { state.week0 = weekStartFor(e.target.value); recompute(); } });

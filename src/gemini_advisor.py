@@ -8,7 +8,10 @@ Call graph for one delivery day D (all inputs are pre-12:00 CET forecasts, never
    (choice / noul / score) with zero output tokens.
 3. ``gemini-4-hydrogen`` on ``v1`` (``client.interactions.create``) -- a JSON-schema constrained
    ``ProcurementAdvisoryMemo``.
-4. ``verify_trading_memo_guardrails`` -- deterministic EPEX / physical / numerical-fidelity checks.
+4. ``verify_trading_memo_guardrails`` -- deterministic EPEX / physical / numerical-fidelity checks. The
+   battery checks run hour by hour on the MILP plan carried in the packet; the memo's block values are
+   averages for reading and must match that plan within 1 MW. Every number in the memo prose must trace
+   back to the packet, the risk gate or the memo's own orders.
 
 Dual mode: live API (key read only from the local ``.env``) with graceful, Pydantic-validated
 fallback to the cached briefings or a rule-based desk memo. The API key is never printed,
@@ -51,11 +54,12 @@ BLOCK_HOURS = {name: b - a for name, a, b in BLOCKS}
 STORAGE_HOURS = FLEX_CAPACITY_MWH / FLEX_POWER_MW
 START_SOC_HOURS = FLEX_INITIAL_SOC_MWH / FLEX_POWER_MW
 ETA = float(np.sqrt(FLEX_ROUNDTRIP_EFF))
-# Block averages hide the hourly MILP profile (a block may discharge two hours, then charge four), so the
-# energy path built from them is an approximation: allow 10% of capacity on the SoC bounds and 15% on the
-# end-of-day balance. A schedule that charges flat out all day still overshoots by several times that.
-SOC_AGGREGATION_TOL = 0.10
-DAILY_BALANCE_TOL = 0.15
+# Energy checks run on the hourly MILP plan, not on block averages: a block may discharge two hours and
+# charge four, so its average says nothing exact about the state of charge. The only tolerance covers the
+# 0.1 MW display rounding of the hourly values (0.06 MWh per hour, about 1.4 MWh on a 24-hour day).
+HOURLY_ROUNDING_MWH_PER_H = 0.06
+# A memo's block flex value is a reading aid; it must equal the block average of the hourly plan within 1 MW.
+FLEX_MATCH_TOL_MW = 1.0
 REGIMES = ["standard_execution", "defensive_hedge", "opportunistic_flex", "scarcity_protocol"]
 
 
@@ -85,6 +89,9 @@ class MilpSchedule(BaseModel):
     charge_hours: list[int]
     discharge_hours: list[int]
     expected_gain_eur: int = Field(description="Value of the plan on the forecast dispatch signal (ex ante), whole euros")
+    hourly_net_mw: list[float] = Field(default_factory=list,
+                                       description="Net battery dispatch for every delivery hour, in delivery order (MW, "
+                                                   "+ = charge, - = discharge): the plan the battery executes")
 
 
 class DayTradingContextPacket(BaseModel):
@@ -204,6 +211,7 @@ def build_context_packet(day_pred: pd.DataFrame, day_feats: pd.DataFrame, shap_t
             charge_hours=[int(h) for h in d.loc[d["bess_charge_mw"] > 1e-3, "hour_local"]],
             discharge_hours=[int(h) for h in d.loc[d["bess_discharge_mw"] > 1e-3, "hour_local"]],
             expected_gain_eur=int(round(exp_gain)),
+            hourly_net_mw=[round(float(v), 1) + 0.0 for v in d["bess_net_grid_mw"]],
         ),
     )
 
@@ -319,32 +327,117 @@ def deterministic_memo(p: DayTradingContextPacket, gate: RiskGate) -> Procuremen
 
 
 # ============================================================================ guardrails
-def block_soc_path(flex_mw: list[float], hours: list[int], flex_limit: float) -> list[float]:
-    """State of charge (MWh) at the end of each block if every block's average dispatch were held flat."""
+def hourly_soc_path(hourly_net_mw: list[float], flex_limit: float) -> list[float]:
+    """State of charge (MWh) at the end of each delivery hour of the MILP plan."""
     soc, path = START_SOC_HOURS * flex_limit, []
-    for f, h in zip(flex_mw, hours):
-        soc += (f * ETA if f > 0 else f / ETA) * h
+    for f in hourly_net_mw:
+        soc += f * ETA if f > 0 else f / ETA
         path.append(soc)
     return path
 
 
-def energy_checks(flex_mw: list[float], hours: list[int], flex_limit: float) -> dict[str, tuple[bool, str]]:
-    """Energy feasibility of block-level flex dispatch: SoC stays in [0, E] and the day ends near the start level."""
+def energy_checks(hourly_net_mw: list[float], flex_limit: float) -> dict[str, tuple[bool, str]]:
+    """Hour-by-hour feasibility of the battery plan: power and SoC limits hold, and the day ends at the start level."""
     cap, s0 = STORAGE_HOURS * flex_limit, START_SOC_HOURS * flex_limit
-    path = block_soc_path(flex_mw, hours, flex_limit)
-    lo, hi = min(path, default=s0), max(path, default=s0)
-    tol = SOC_AGGREGATION_TOL * cap
-    soc_ok = lo >= -tol - 1e-9 and hi <= cap + tol + 1e-9
-    end = path[-1] if path else s0
-    bal_ok = abs(end - s0) <= DAILY_BALANCE_TOL * cap + 1e-9
+    if not hourly_net_mw:
+        return {"flex_state_of_charge_within_capacity": (False, "the packet carries no hourly battery plan"),
+                "flex_daily_energy_balance": (False, "the packet carries no hourly battery plan")}
+    tol = HOURLY_ROUNDING_MWH_PER_H * len(hourly_net_mw)
+    path = hourly_soc_path(hourly_net_mw, flex_limit)
+    lo, hi = min(path), max(path)
+    power_ok = all(abs(f) <= flex_limit + 0.05 + 1e-9 for f in hourly_net_mw)
+    soc_ok = power_ok and lo >= -tol - 1e-9 and hi <= cap + tol + 1e-9
+    bal_ok = abs(path[-1] - s0) <= tol + 1e-9
     return {
-        "flex_state_of_charge_within_capacity": (soc_ok, f"block SoC path {round(lo):,}..{round(hi):,} MWh vs capacity {round(cap):,} MWh"),
-        "flex_daily_energy_balance": (bal_ok, f"end of day {round(end):,} MWh vs start {round(s0):,} MWh"),
+        "flex_state_of_charge_within_capacity": (soc_ok, f"hourly SoC {lo + 0.0:,.1f}..{hi:,.1f} MWh vs capacity {cap:,.0f} MWh"
+                                                 + ("" if power_ok else f"; an hour exceeds +-{flex_limit:,.0f} MW")),
+        "flex_daily_energy_balance": (bal_ok, f"end of day {path[-1]:,.1f} MWh vs start {s0:,.0f} MWh"),
     }
 
 
-def verify_trading_memo_guardrails(memo: dict | ProcurementAdvisoryMemo, packet: DayTradingContextPacket) -> dict:
-    """Deterministic check of an AI memo against EPEX limits, asset physics and the input packet."""
+def plan_block_means(packet: DayTradingContextPacket) -> dict[str, float]:
+    """Block averages of the hourly plan (blocks are consecutive runs of delivery hours, 23/25-hour days included)."""
+    plan, out, i = packet.milp.hourly_net_mw, {}, 0
+    if len(plan) != sum(b.hours for b in packet.blocks):
+        return {b.block: b.flex_net_mw for b in packet.blocks}
+    for b in packet.blocks:
+        chunk = plan[i:i + b.hours]
+        out[b.block] = float(np.mean(chunk)) if chunk else 0.0
+        i += b.hours
+    return out
+
+
+# Numbers in the memo prose: every quantity must trace back to a verified field. A quantity is a number
+# with a unit or currency next to it, a decimal, a k/m multiplier, or any value above 24; bare integers
+# up to 24 (hours, block bounds, counts, the 0-3 risk scale) are labels, not figures.
+NUMBER_TOKEN = (r"(?<![\w.,])(?P<sign>[-\u2212+])?(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+                r"(?P<suf>[km](?![A-Za-z]))?(?:\s?(?P<word>million|thousand|bn|billion)\b)?")
+UNIT_AFTER = r"^\s*(?:%|percent|/MWh|MWh|MW|GW|EUR|\u20ac)"
+UNIT_BEFORE = r"(?:EUR|\u20ac)\s*$"
+TRACE_CONSTANTS = sorted({0.0, 1.0, 1.5, 7.0, 12.0, 99.0, 100.0, 150.0, 10.0, 15.0, 25.0, 50.0, 75.0, 80.0, 85.0, 90.0,
+                          float(EPEX_MIN_PRICE), float(EPEX_MAX_PRICE), SCARCITY_MIN_CAP, FIRM_LOAD_MIN_CAP,
+                          100 * SCARCITY_SPIKE_PROB, 100 * CURTAILMENT_GUARD_PROB, 100 * FLEX_ROUNDTRIP_EFF})
+
+
+def _numeric_leaves(obj) -> list[float]:
+    if isinstance(obj, bool) or obj is None:
+        return []
+    if isinstance(obj, (int, float)):
+        return [float(obj)] if np.isfinite(obj) else []
+    if isinstance(obj, dict):
+        return [x for v in obj.values() for x in _numeric_leaves(v)]
+    if isinstance(obj, (list, tuple)):
+        return [x for v in obj for x in _numeric_leaves(v)]
+    return []
+
+
+def traceable_values(packet: dict, memo: dict, gate: dict | None = None) -> np.ndarray:
+    """Every value a memo may quote: packet and risk-gate fields, the memo's own orders, asset and EPEX
+    constants, and a few direct readings (block P10-P90 spreads, plan totals, hour counts, the date)."""
+    base = _numeric_leaves(packet) + _numeric_leaves(gate or {}) + TRACE_CONSTANTS
+    base += _numeric_leaves([{k: v for k, v in o.items() if k != "rationale"} for o in memo.get("block_orders", [])])
+    power = float(packet.get("flex_power_mw", 0.0))
+    base += [STORAGE_HOURS * power, START_SOC_HOURS * power]
+    for b in packet.get("blocks", []):
+        base += [b["price_p90_eur_mwh"] - b["price_p10_eur_mwh"], b["load_p90_mw"] - b["load_p10_mw"]]
+    milp = packet.get("milp", {})
+    plan = milp.get("hourly_net_mw", []) or []
+    base += [sum(f for f in plan if f > 0), -sum(f for f in plan if f < 0),
+             len(milp.get("charge_hours", [])), len(milp.get("discharge_hours", []))]
+    base += [float(x) for x in re.findall(r"\d+", str(packet.get("delivery_date", "")))]
+    v = np.abs(np.asarray(base, dtype=float))
+    return np.unique(np.concatenate([v, v[v <= 1.0] * 100, v * 1000, v / 1000]))
+
+
+def untraceable_numbers(texts: list[str], allowed: np.ndarray) -> list[str]:
+    """Quantities in the prose that match no allowed value, within the precision the figure is written to:
+    half a unit of its last decimal, and for whole numbers of 1,000 or more, rounding to tens or hundreds
+    ('EUR 63,200' for 63,199). A k / m multiplier scales the precision with the figure."""
+    bad = []
+    for txt in texts:
+        for m in re.finditer(NUMBER_TOKEN, txt):
+            raw = m.group("num")
+            x = float(raw.replace(",", ""))
+            mult = {"k": 1e3, "m": 1e6, "thousand": 1e3, "million": 1e6, "bn": 1e9, "billion": 1e9}
+            scale = mult.get(m.group("suf") or "", 1.0) * mult.get(m.group("word") or "", 1.0)
+            unit = bool(re.match(UNIT_AFTER, txt[m.end():m.end() + 8])) or bool(re.search(UNIT_BEFORE, txt[max(0, m.start() - 6):m.start()]))
+            decimals = len(raw.split(".")[1]) if "." in raw else 0
+            if not (unit or decimals or scale != 1.0 or x > 24):
+                continue
+            digits = raw.replace(",", "")
+            zeros = min(len(digits) - len(digits.rstrip("0")), 2) if not decimals and x >= 1000 else 0
+            tol = 0.5 * 10.0 ** (zeros - decimals) * scale + 1e-9
+            if not np.any(np.abs(allowed - x * scale) <= tol):
+                bad.append(m.group(0).strip())
+    return sorted(set(bad))
+
+
+def verify_trading_memo_guardrails(memo: dict | ProcurementAdvisoryMemo, packet: DayTradingContextPacket,
+                                   gate: dict | RiskGate | None = None) -> dict:
+    """Deterministic check of an AI memo against EPEX limits, asset physics and the input packet.
+
+    ``gate`` is the risk gate the memo writer saw; its figures may be quoted in the prose.
+    """
     checks: list[dict] = []
 
     def add(name, ok, detail=""):
@@ -361,14 +454,13 @@ def verify_trading_memo_guardrails(memo: dict | ProcurementAdvisoryMemo, packet:
     add("all_five_blocks_present", sorted(o.block for o in m.block_orders) == sorted(blocks), f"{len(m.block_orders)} orders")
     add("quantile_tau_in_[0.10,0.90]", all(0.10 <= o.recommended_quantile_tau <= 0.90 for o in m.block_orders))
     add("flex_dispatch_within_power_limit", all(abs(o.flex_dispatch_mw) <= limit + 1e-9 for o in m.block_orders), f"limit +-{limit:,.0f} MW")
-    order_flex = {o.block: o.flex_dispatch_mw for o in m.block_orders}
-    names = [name for name, _, _ in BLOCKS if name in blocks]
-    hours = [blocks[n].hours or BLOCK_HOURS[n] for n in names]
-    for check, (ok, detail) in energy_checks([order_flex.get(n, 0.0) for n in names], hours, limit).items():
+    for check, (ok, detail) in energy_checks(packet.milp.hourly_net_mw, limit).items():
         add(check, ok, detail)
-    drift = [o.block for o in m.block_orders if o.block in blocks
-             and abs(o.flex_dispatch_mw - blocks[o.block].flex_net_mw) > max(15.0, 0.25 * limit)]
-    add("flex_consistent_with_milp_schedule", not drift, f"blocks off the MILP plan: {drift}" if drift else "")
+    plan_means = plan_block_means(packet)
+    drift = [o.block for o in m.block_orders if o.block in plan_means
+             and abs(o.flex_dispatch_mw - plan_means[o.block]) > FLEX_MATCH_TOL_MW + 1e-9]
+    add("flex_consistent_with_milp_schedule", not drift,
+        f"block values more than {FLEX_MATCH_TOL_MW:g} MW off the hourly plan: {drift}" if drift else "")
     add("limit_price_in_EPEX_[-500,4000]", all(EPEX_MIN_PRICE <= o.limit_price_cap_eur_mwh <= EPEX_MAX_PRICE for o in m.block_orders))
     vol_ok, cap_ok = True, True
     for o in m.block_orders:
@@ -390,6 +482,9 @@ def verify_trading_memo_guardrails(memo: dict | ProcurementAdvisoryMemo, packet:
     raw_p = sorted({t for txt in prose for t in re.findall(RAW_PROBABILITY, txt)})
     add("no_snake_case_identifiers_in_prose", not snake, ", ".join(snake[:5]))
     add("no_raw_decimal_probabilities_in_prose", not raw_p, ", ".join(raw_p[:5]))
+    gate_d = gate.model_dump() if isinstance(gate, RiskGate) else gate
+    stray = untraceable_numbers(prose, traceable_values(packet.model_dump(), m.model_dump(), gate_d))
+    add("numbers_in_prose_traceable_to_packet", not stray, ", ".join(stray[:6]))
     add("risk_level_in_[0,3]", 0 <= m.risk_level <= 3)
     return {"passed": all(c["passed"] for c in checks), "checks": checks}
 
@@ -427,7 +522,9 @@ SYSTEM_INSTRUCTION_TEMPLATE = (
     "lie inside the block's P10-P90 conformal load band, the recommended quantile tau in [0.10, 0.90], and "
     "flex_dispatch_mw in [-{power}, {power}] (+ = charge) consistent with the MILP schedule. flex_dispatch_mw is the "
     "block-average net dispatch, a summary only: hourly execution follows the MILP plan, and the block averages must "
-    "keep the state of charge between 0 and {capacity} MWh and bring it back to the start level by the end of the day.\n"
+    "keep the state of charge between 0 and {capacity} MWh and bring it back to the start level by the end of the day. "
+    "Copy each block's flex_dispatch_mw from the block's flex_net_mw: it is an average for reading, not an execution "
+    "order, and the battery executes milp.hourly_net_mw hour by hour.\n"
     "Limit prices follow EPEX practice for a supplier's firm (inelastic) load: the buy order must clear, so never cap "
     "it near the forecast. In any block with BUY_UPPER_QUANTILE and P(price > 150) >= 30%, or on a Scarcity Protocol "
     "day, set limit_price_cap_eur_mwh to the technical ceiling 4000 EUR/MWh (a price-independent bid); a cap at P90 "
@@ -438,6 +535,9 @@ SYSTEM_INSTRUCTION_TEMPLATE = (
     "never opportunistic_flex or residual_load_forecast_mw), format probabilities as clean percentages (e.g. '95%', "
     "not '0.9481') and EUR figures in whole euros with thousand separators (e.g. 'EUR 63,200', not '63199.0 EUR' or "
     "'EUR 63,199.0').\n"
+    "Every figure you write must be a value from the context packet, the risk gate or your own block orders "
+    "(display rounding is fine). Do not compute new totals, differences, averages or ratios, and never write a "
+    "number you cannot point to in the packet.\n"
     "In executive_summary, spell out the battery plan with its delivery hours: list every consecutive run of hours in "
     "milp.charge_hours and in milp.discharge_hours as a range (hours 2, 3, 4 become '02-04h'; a single hour 6 becomes "
     "'06h'), without dropping or adding any hour, and say why those hours, using the block prices and probabilities."
@@ -560,6 +660,10 @@ FEEDBACK = {
                                           "English words with spaces (e.g. 'German bridge day', 'holiday low demand'); the "
                                           "market_regime field keeps its enum value, but no text field may contain an underscore.",
     "no_raw_decimal_probabilities_in_prose": "Write these probabilities as whole percentages: {detail}.",
+    "numbers_in_prose_traceable_to_packet": "These figures match no value in the packet, the risk gate or your block "
+                                            "orders: {detail}. Replace each one with the packet value it refers to, or "
+                                            "delete it. Do not compute new numbers.",
+    "flex_consistent_with_milp_schedule": "Set flex_dispatch_mw of each block equal to the block's flex_net_mw ({detail}).",
 }
 
 
@@ -598,7 +702,7 @@ def generate_briefing(packet: DayTradingContextPacket, key: str | None) -> dict:
     if memo is None:
         memo = deterministic_memo(packet, gate)
         mode = "deterministic_template"
-    audit = verify_trading_memo_guardrails(memo, packet)
+    audit = verify_trading_memo_guardrails(memo, packet, gate)
     for _ in range(FEEDBACK_ROUNDS):   # a rejected live draft goes back with plain-language corrections
         if audit["passed"] or mode != "live_gemini":
             break
@@ -606,14 +710,14 @@ def generate_briefing(packet: DayTradingContextPacket, key: str | None) -> dict:
         try:
             memo, used, notes = _call_reasoning(packet, gate, feedback=failed)
             failover += notes
-            audit = verify_trading_memo_guardrails(memo, packet)
+            audit = verify_trading_memo_guardrails(memo, packet, gate)
         except Exception as exc:
             errors.append(f"interactions retry: {_sanitize(exc, key)}")
     if not audit["passed"] and mode == "live_gemini":
         failed_checks = ", ".join(f"{c['check']} {c['detail']}".strip() for c in audit["checks"] if not c["passed"])
         errors.append(f"guardrails rejected the live memo ({failed_checks}); rule-based memo substituted")
         memo, mode, used = deterministic_memo(packet, gate), "deterministic_template_after_guardrail_rejection", None
-        audit = verify_trading_memo_guardrails(memo, packet)
+        audit = verify_trading_memo_guardrails(memo, packet, gate)
     return {
         "mode": mode,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -671,7 +775,7 @@ def _reusable(entry: dict | None, packet: DayTradingContextPacket, key: str | No
         return False
     if key and (refresh or entry.get("mode") != "live_gemini"):
         return False  # with a key, try for a fresh live memo unless the cached one is already live
-    audit = verify_trading_memo_guardrails(entry["memo"], packet)
+    audit = verify_trading_memo_guardrails(entry["memo"], packet, entry.get("risk_gate"))
     entry["guardrail_audit"] = audit
     return bool(audit["passed"])
 

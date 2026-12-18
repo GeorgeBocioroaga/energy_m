@@ -51,6 +51,9 @@ def build_modular(m: dict) -> nbformat.NotebookNode:
     st = {s["series"]: s for s in m["econometrics"]["stationarity"]}
     p1, p2 = fin["pillar1_spot_arbitrage"], fin["pillar2_quantile_hedge"]
     w10 = p1["wear_sensitivity"]["10"]
+    comp, single = fin["ml_alpha_components"], fin["ml_alpha_single_reference"]
+    seen = ", ".join(f"{r['train_hours_from_test_year']:,}" for r in m["holdout_refits"])
+    n_checks = max(d["checks_total"] for d in g["days"].values())
     md = new_markdown_cell
     cells = []
     cells.append(md(
@@ -61,10 +64,14 @@ def build_modular(m: dict) -> nbformat.NotebookNode:
         f"| Demand | MAE **{k['demand_mae_mw']:,.0f} MW**, P10-P90 coverage **{k['demand_picp80_pct']:.1f}%** | ENTSO-E {k['entsoe_mae_mw']:,.0f} MW (−{k['demand_improvement_vs_entsoe_pct']:.1f}%, Diebold-Mariano {pval(k['demand_dm_pvalue'])}) |\n"
         f"| Price | MAE **€{k['price_mae_eur']:.2f}/MWh**, ROC-AUC **{k['neg_price_roc_auc']:.3f}** on hours ≤ €0 | last week's price €{k['naive_price_mae_eur']:.2f}/MWh (−{k['price_improvement_vs_naive_pct']:.1f}%) |\n"
         f"| Battery arbitrage | **{eur(k['pillar1_annual_eur'])}** gross, {eur(w10['net_gain_eur'])} after €10/MWh wear | same MILP on D-7 prices: {eur(k['pillar1_naive_dispatch_eur'])} |\n"
-        f"| Quantile hedge | **{eur(k['pillar2_annual_eur'])}** lower imbalance cost | P50 bidding |\n"
+        f"| Quantile hedge | **{eur(k['pillar2_annual_eur'])}** lower imbalance cost | P50 bid of the same load forecast |\n"
         f"| Gemini 4 copilot | {len(g['days'])} reference days, all guardrails passed: **{'yes' if g['all_guardrails_passed'] else 'no'}** | rule-based memo |\n\n"
-        f"Total 2025 value is {eur(k['combined_annual_eur'])} gross. The part that comes from forecasting rather than from owning "
-        f"the asset and the optimiser is {eur(fin['ml_alpha_vs_naive_desk_eur'])}."
+        f"Total 2025 value is {eur(k['combined_annual_eur'])} gross. The forecasting alpha of {eur(fin['ml_alpha_vs_naive_desk_eur'])} adds "
+        f"two numbers with different reference points: {eur(comp['battery_uplift_vs_d7_price_plan_eur'])} on the battery against the same "
+        f"MILP on D-7 prices, and {eur(comp['hedge_saving_vs_p50_bid_eur'])} on the hedge against a P50 bid. Against one D-7 desk for both "
+        f"pillars the stack is worth {eur(single['gross_eur'])}.\n\n"
+        f"No model or setting was tuned on 2025. The 2025 forecasts come from four quarterly refits; each refit also trains on "
+        f"the 2025 hours delivered before its quarter ({seen} hours), with a 48-hour gap (47 h in UTC in April)."
     ))
     cells.append(new_code_cell(
         "import json, sys, warnings\nfrom pathlib import Path\nwarnings.filterwarnings('ignore')\n"
@@ -209,7 +216,9 @@ def build_modular(m: dict) -> nbformat.NotebookNode:
         f"Wear matters: at €10/MWh per leg the net figure is {eur(w10['net_gain_eur'])} and cycling drops to {w10['equivalent_full_cycles']:.0f} full cycles.\n\n"
         f"Bidding the newsvendor quantile instead of P50 saves {eur(p2['annual_saving_eur'])} of imbalance cost under the parametric "
         f"penalty model ({p2['saving_pct_of_penalty']:.1f}% of the P50 cost; CI {eur(p2['bootstrap_ci95'][0])} to {eur(p2['bootstrap_ci95'][1])}). "
-        f"A single static τ already captures {eur(p2['static_tau_saving_eur'])}; switching τ by regime adds {eur(p2['dynamic_regime_uplift_eur'])}."
+        f"One τ fixed in advance from 2024 prices (τ = {p2['static_tau']:.3f}) captures {eur(p2['static_tau_saving_eur'])}; switching τ by "
+        f"regime adds {eur(p2['dynamic_regime_uplift_eur'])}. At higher wear the optimiser re-plans, so the gross and net figures are "
+        "different schedules."
     ))
     cells.append(new_code_cell(
         "from src.decision_engine import solve_daily_dispatch\n"
@@ -218,7 +227,7 @@ def build_modular(m: dict) -> nbformat.NotebookNode:
         "print(f\"{pd.Timestamp(day):%d %b %Y}: state of charge between {sol['soc'].min():.0f} and {sol['soc'].max():.0f} MWh, \"\n"
         "      f\"back to {sol['soc'][-1]:.0f} MWh at midnight; settled value EUR {float(((sol['discharge'] - sol['charge']) * d['y_price'].to_numpy()).sum()):,.0f}\")\n"
         "ws = M['financials']['pillar1_spot_arbitrage']['wear_sensitivity']\n"
-        "display(pd.DataFrame({f'EUR {k}/MWh per leg': {'Net arbitrage (EUR m)': v['net_gain_eur'] / 1e6, 'Alpha vs naive, net (EUR m)': v['ml_uplift_net_eur'] / 1e6,\n"
+        "display(pd.DataFrame({f'EUR {k}/MWh per leg': {'Net arbitrage (EUR m)': v['net_gain_eur'] / 1e6, 'Uplift vs D-7 plan, net (EUR m)': v['ml_uplift_net_eur'] / 1e6,\n"
         "                                                'Full cycles': round(v['equivalent_full_cycles']), 'Active days': v['active_days']}\n"
         "                      for k, v in ws.items()}).round(2))\n"
         "sm = M['financials']['sensitivity_matrix']\n"
@@ -248,10 +257,12 @@ def build_modular(m: dict) -> nbformat.NotebookNode:
         "## 10 · Gemini 4 trading copilot\n\n"
         f"`{g['models']['decision']}` (v1beta Decisions API) sets the risk gate and `{g['models']['reasoning']}` (v1 Interactions API, "
         "JSON-schema output) writes the order memo; when it is busy (429, 503 or a timeout) `gemini-3.5-flash-lite` takes over. "
-        f"The four memos below were written by {', '.join(f'`{u}`' for u in g['models'].get('reasoning_used', [])) or 'the rule-based fallback'}. Deterministic guardrails then check EPEX limits (−500 to 4,000 €/MWh), "
-        "the ±100 MW power rating, a state of charge that stays between empty and 400 MWh and returns to its start level, "
-        "τ between 0.10 and 0.90, volumes inside the conformal band and the scarcity cap rule. The flex column is the "
-        "block-average net dispatch, a summary: the battery itself follows the hourly MILP schedule."))
+        f"The four memos below were written by {', '.join(f'`{u}`' for u in g['models'].get('reasoning_used', [])) or 'the rule-based fallback'}. {n_checks} deterministic checks then test EPEX limits (−500 to 4,000 €/MWh), "
+        "the ±100 MW power rating, the hourly battery plan (state of charge between empty and 400 MWh, back to its start level "
+        "at midnight), τ between 0.10 and 0.90, volumes inside the conformal band and the scarcity cap rule. The flex column is "
+        "the block average of the hourly plan, for reading only; it must match the plan within 1 MW, and the battery executes the "
+        "hourly plan. A last check traces every figure in the memo prose to the packet, the risk gate or the orders. It proves "
+        "that a figure exists in the inputs, not that the sentence uses it with the right meaning."))
     cells.append(new_code_cell(
         "from src.gemini_advisor import REGIME_NAMES\n"
         "cache = json.loads(GEMINI_CACHE_PATH.read_text(encoding='utf-8'))\n"
@@ -280,13 +291,15 @@ def build_modular(m: dict) -> nbformat.NotebookNode:
         "## 11 · Production on GCP\n\n```mermaid\nflowchart LR\n  A[ENTSO-E / EPEX / ECMWF feeds] --> B[(BigQuery feature store)]\n"
         "  B --> C[Cloud Run job 10:45 CET<br/>forecasts + MILP]\n  C --> D[Gemini API<br/>decision-1 + hydrogen]\n  D --> E[Guardrails + decision log]\n"
         "  E --> F[Trader dashboard 11:05 CET]\n  C --> G[Drift and coverage monitor]\n  G -->|alert| C\n```\n\n"
-        "Cloud Scheduler starts the job at 10:45 CET; bids reach the desk at 11:05 CET, 55 minutes before gate closure."))
+        "This is a proposed design, not a running service. Cloud Scheduler would start the job at 10:45 CET, and bids would reach "
+        "the desk at 11:05 CET, 55 minutes before gate closure."))
     cells.append(md(
         "## 12 · Conclusions and next 90 days\n\n"
         f"1. **Demand:** −{k['demand_improvement_vs_entsoe_pct']:.1f}% MAE against the official ENTSO-E forecast, with {k['demand_picp80_pct']:.1f}% P10-P90 coverage.\n"
         f"2. **Price:** €{k['price_mae_eur']:.2f}/MWh MAE and ROC-AUC {k['neg_price_roc_auc']:.3f} on hours at or below zero, in a year with {k['nonpositive_hours_2025']} such hours.\n"
         f"3. **Value:** {eur(k['combined_annual_eur'])} gross in 2025 ({eur(k['combined_net_wear_low_eur'])} to {eur(k['combined_net_wear_high_eur'])} "
-        f"net of wear); {eur(fin['ml_alpha_vs_naive_desk_eur'])} of it is attributable to forecasting.\n\n"
+        f"net of wear). The models add {eur(comp['battery_uplift_vs_d7_price_plan_eur'])} on the battery against a D-7 price plan and "
+        f"{eur(comp['hedge_saving_vs_p50_bid_eur'])} on the hedge against a P50 bid.\n\n"
         "Next: intraday re-optimisation on SIDC, multi-step EPEX bid curves, and ECMWF ensemble weather as model input."))
     nb = new_notebook(cells=cells)
     nb.metadata["kernelspec"] = {"name": "python3", "display_name": "Python 3", "language": "python"}
@@ -539,15 +552,16 @@ for fig in (fig03, fig07, fig08, fig09):
     fig(ctx)'''
 
 SA_DECISION_RUN = r'''pred, p1 = run_pillar1(pred, pri["validation"])
-tau, p2 = run_pillar2(pred, report["national_mean_load_mw"])
+# the static benchmark tau is fixed from 2024 prices, before the test year
+tau_2024 = ex_ante_static_tau(clean.loc[clean["ts_local"].dt.year == TEST_YEAR - 1, "price_eur_mwh"].to_numpy())
+tau, p2 = run_pillar2(pred, report["national_mean_load_mw"], static_tau=tau_2024)
 pred["hedge_tau"] = tau.values
 pred["portfolio_load_mw"] = p2["summary"]["scale_alpha"] * pred["y_load"]
 pred["bid_p50_mw"], pred["bid_dynamic_mw"] = p2["bid_p50"], p2["bid_dyn"]
 s1, s2 = p1["summary"], p2["summary"]
-fin = {"pillar1_spot_arbitrage": s1, "pillar2_quantile_hedge": s2,
-       "sensitivity_matrix": sensitivity_matrix(pred, report["national_mean_load_mw"]),
-       "combined_annual_value_eur": s1["annual_gain_eur"] + s2["annual_saving_eur"],
-       "ml_alpha_vs_naive_desk_eur": s1["ml_uplift_vs_naive_eur"] + s2["annual_saving_eur"]}
+fin = financial_summary(s1, s2, sensitivity_matrix(pred, report["national_mean_load_mw"]),
+                        {"power_mw": ASSET.power_mw, "capacity_mwh": ASSET.capacity_mwh,
+                         "roundtrip_eff": ASSET.roundtrip_eff, "wear_cost_eur_mwh": ASSET.wear_cost_eur_mwh})
 M["financials"] = fin
 ctx.update({"pred": pred, "boot_p1": s1["bootstrap_distribution_sample"], "boot_p2": s2["bootstrap_distribution_sample"],
             "p2_daily": p2["daily"],
@@ -556,16 +570,17 @@ ctx.update({"pred": pred, "boot_p1": s1["bootstrap_distribution_sample"], "boot_
 m = lambda x: f"EUR {x / 1e6:,.2f}m"
 value = pd.DataFrame([
     ("Battery arbitrage, gross", m(s1["annual_gain_eur"]), f"{m(s1['bootstrap_ci95'][0])} to {m(s1['bootstrap_ci95'][1])}"),
-    ("Same MILP on D-7 prices (naive desk)", m(s1["naive_dispatch_gain_eur"]), ""),
-    ("Forecasting alpha in arbitrage", m(s1["ml_uplift_vs_naive_eur"]),
+    ("Same MILP on D-7 prices", m(s1["naive_dispatch_gain_eur"]), ""),
+    ("Battery uplift vs the D-7 plan", m(s1["ml_uplift_vs_naive_eur"]),
      f"{m(s1['ml_uplift_bootstrap_ci95'][0])} to {m(s1['ml_uplift_bootstrap_ci95'][1])}"),
-    ("Quantile hedge vs P50 bidding", m(s2["annual_saving_eur"]), f"{m(s2['bootstrap_ci95'][0])} to {m(s2['bootstrap_ci95'][1])}"),
-    ("  of which static tau", m(s2["static_tau_saving_eur"]), ""),
+    ("Quantile hedge vs a P50 bid", m(s2["annual_saving_eur"]), f"{m(s2['bootstrap_ci95'][0])} to {m(s2['bootstrap_ci95'][1])}"),
+    (f"  of which one tau fixed from 2024 ({s2['static_tau']:.3f})", m(s2["static_tau_saving_eur"]), ""),
     ("  of which regime switching", m(s2["dynamic_regime_uplift_eur"]), ""),
     ("Combined value, gross", m(fin["combined_annual_value_eur"]), ""),
-    ("Forecasting alpha, both pillars", m(fin["ml_alpha_vs_naive_desk_eur"]), ""),
+    ("Forecasting alpha (battery vs D-7 + hedge vs P50)", m(fin["ml_alpha_vs_naive_desk_eur"]), ""),
+    ("Same stack vs one D-7 desk, gross", m(fin["ml_alpha_single_reference"]["gross_eur"]), ""),
 ], columns=["2025 out-of-time result", "Value", "95% CI (circular block bootstrap)"]).set_index("2025 out-of-time result")
-wear = pd.DataFrame({f"EUR {k}/MWh per leg": {"Net arbitrage": m(v["net_gain_eur"]), "Alpha vs naive (net)": m(v["ml_uplift_net_eur"]),
+wear = pd.DataFrame({f"EUR {k}/MWh per leg": {"Net arbitrage": m(v["net_gain_eur"]), "Uplift vs D-7 plan (net)": m(v["ml_uplift_net_eur"]),
                                                 "Full cycles": f"{v['equivalent_full_cycles']:.0f}", "Active days": v["active_days"]}
                      for k, v in s1["wear_sensitivity"].items()})
 print(f"Dispatch signal chosen on Sep-Dec 2024: {s1['dispatch_signal']} | oracle capture {s1['oracle_capture_ratio_pct']:.1f}% "
@@ -655,13 +670,14 @@ def build_standalone(m: dict) -> nbformat.NotebookNode:
         md(f"# {m['project']['title']}\n\n**{m['project']['author']}**\n\n"
            "A German supplier buying for a 1,000 MW book has to send 24 hourly bids to EPEX SPOT before the 12:00 CET gate "
            "closure, knowing realised market data only up to 10:00 the day before. This notebook builds the whole decision chain "
-           "on the public ENTSO-E / EPEX data (2019-2025) and judges it on 2025, a year none of the models saw.\n\n"
+           "on the public ENTSO-E / EPEX data (2019-2025) and judges it on 2025. No model or setting is tuned on 2025; the 2025 "
+           "forecasts come from four quarterly refits that also train on the 2025 hours before each quarter.\n\n"
            "| | 2025 out-of-time result |\n|---|---|\n"
            f"| Demand forecast | MAE {k['demand_mae_mw']:,.0f} MW vs {k['entsoe_mae_mw']:,.0f} MW for the official ENTSO-E forecast (−{k['demand_improvement_vs_entsoe_pct']:.1f}%) |\n"
            f"| Price forecast | MAE €{k['price_mae_eur']:.2f}/MWh vs €{k['naive_price_mae_eur']:.2f}/MWh for last week's price; ROC-AUC {k['neg_price_roc_auc']:.3f} on hours at or below zero |\n"
            f"| Battery arbitrage (100 MW / 400 MWh) | {eur(k['pillar1_annual_eur'])} gross, {eur(w10['net_gain_eur'])} after €10/MWh wear per leg; {eur(k['pillar1_ml_uplift_eur'])} more than the same optimiser fed with D-7 prices |\n"
-           f"| Quantile hedging | {eur(k['pillar2_annual_eur'])} lower imbalance cost than P50 bidding, {eur(k['pillar2_dynamic_uplift_eur'])} of it from regime switching |\n"
-           f"| Forecasting alpha | {eur(fin['ml_alpha_vs_naive_desk_eur'])} a year over a desk that runs the same tools on naive inputs |\n\n"
+           f"| Quantile hedging | {eur(k['pillar2_annual_eur'])} lower imbalance cost than a P50 bid, {eur(k['pillar2_dynamic_uplift_eur'])} of it from regime switching |\n"
+           f"| Forecasting alpha | {eur(fin['ml_alpha_vs_naive_desk_eur'])}: battery vs a D-7 price plan plus hedge vs a P50 bid (two reference points) |\n\n"
            "**Running it.** The notebook needs no other project file. It installs missing packages, looks for `dataset_de_lu.parquet` "
            "next to it (or in `data/raw/`) and otherwise downloads it from Kaggle. A full run takes about 15 minutes on a laptop CPU. "
            "With a `GEMINI_API_KEY` in a local `.env` the trading memos are written live by Gemini (`gemini-4-hydrogen`, or "
@@ -712,8 +728,9 @@ def build_standalone(m: dict) -> nbformat.NotebookNode:
         md("The fan charts and calibration plots use the full 2025 year; calibration uses ten equal-width probability bins."),
         code(SA_MERGE_FIGS),
         md("## 8 · From forecasts to money\n\nA HiGHS MILP schedules a 100 MW / 400 MWh battery each day on the forecast and is "
-           "settled on the real price. The same optimiser fed with last week's prices is the naive benchmark, so the difference "
-           "is what forecasting adds. The supply book bids the newsvendor quantile of demand instead of the median. "
+           "settled on the real price. The same optimiser fed with last week's prices is the battery benchmark, so the difference "
+           "is what forecasting adds there. The supply book bids the newsvendor quantile of demand instead of the median; its "
+           "benchmark is the P50 bid, and the one-τ comparison uses a τ fixed from 2024 prices. "
            "Confidence intervals come from a circular 7-day block bootstrap."),
         code(module_source("decision_engine")),
         code(SA_DECISION_RUN + "\nfor fig in (fig10, fig11):\n    fig(ctx)"),
@@ -723,8 +740,9 @@ def build_standalone(m: dict) -> nbformat.NotebookNode:
         md("## 10 · Gemini 4 trading copilot\n\nFor four characteristic days the forecasts, probabilities, SHAP drivers and the "
            "battery plan go to `gemini-decision-1` (risk gate) and `gemini-4-hydrogen` (order memo), with `gemini-3.5-flash-lite` taking "
            "over when hydrogen is busy (429, 503 or a timeout). Deterministic guardrails check "
-           "every memo against EPEX limits, the battery's power and energy limits, the conformal band and the scarcity cap rule before "
-           "a trader sees it. The flex figure per block is an average; the battery itself follows the hourly MILP schedule."),
+           "every memo against EPEX limits, the battery's power limit, the hourly battery plan, the conformal band and the scarcity cap "
+           "rule before a trader sees it, and trace every figure in the prose to the inputs. The flex figure per block is an average "
+           "for reading; it must match the hourly plan within 1 MW, and the battery executes the hourly plan."),
         code(module_source("gemini_advisor", drop={"load_api_key", "run_briefings", "_reusable"}) + SA_GEMINI_KEY),
         code(SA_GEMINI_RUN),
         md("## Conclusions\n\n"

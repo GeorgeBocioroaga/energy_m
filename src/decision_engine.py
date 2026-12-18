@@ -11,7 +11,14 @@ at 0.5 / 5 / 10 EUR/MWh per leg (LFP degradation).
 
 Pillar 2: newsvendor volume hedging of the scaled 1,000 MW portfolio, bidding the conformal
 load quantile tau* = clip(c_u / (c_u + c_o), 0.15, 0.85) instead of the median, under a
-parametric imbalance-cost model and a 3x3 sensitivity grid.
+parametric imbalance-cost model and a 3x3 sensitivity grid. The static-quantile benchmark that
+splits the saving into "one fixed tau" and "regime switching" takes its tau from the 2024 cost
+structure, so it is fixed before the 2025 test year starts.
+
+Reference points: the battery uplift is measured against the same MILP on the D-7 price, the
+hedge saving against bidding the P50 of the same load forecast. ``financial_summary`` reports the
+two separately and adds a single-reference view (a D-7 desk for both: D-7 price for the battery,
+D-7 load for the bid), gross and net of the same wear cost.
 
 Both pillars report a 95 % circular block-bootstrap CI (B = 2,000 resamples of 365 days,
 7-day blocks wrapped around the year end) and 95 % daily VaR / CVaR.
@@ -224,8 +231,23 @@ def realised_penalty(load, bid, price, pi_base=10.0, asym=1.0) -> np.ndarray:
     return short * cu + long_ * co
 
 
+def ex_ante_static_tau(prices: np.ndarray, pi_base: float = 10.0, asym: float = 1.0) -> float:
+    """Static newsvendor quantile from a past year's realised cost structure (mean of the clipped hourly ratio).
+
+    Called on 2024 prices, it fixes the static benchmark before the 2025 test year, so the benchmark
+    does not borrow the 2025 mean of the dynamic tau.
+    """
+    p = np.asarray(prices, dtype=float)
+    cu = pi_base + asym * (0.25 * np.maximum(p, 0) + 40.0 * (p > 150))
+    co = pi_base + asym * (45.0 * (p <= 0) + 0.50 * np.maximum(-p, 0))
+    return float(np.mean(np.clip(cu / (cu + co), 0.15, 0.85)))
+
+
 def run_pillar2(pred: pd.DataFrame, national_mean_mw: float, pi_base: float = 10.0, asym: float = 1.0,
-                with_bootstrap: bool = True) -> tuple[pd.Series, dict]:
+                with_bootstrap: bool = True, static_tau: float | None = None) -> tuple[pd.Series, dict]:
+    """Newsvendor hedge on the scaled portfolio. ``static_tau`` is the fixed benchmark quantile; pass the
+    ex-ante value from ``ex_ante_static_tau`` (2024). Without it the 2025 mean of the dynamic tau is used,
+    which is an in-sample benchmark and is labelled as such in the output."""
     alpha = PORTFOLIO_MEAN_MW / national_mean_mw
     qcols = [f"load_q{int(round(t * 100)):02d}" for t in QUANTILE_GRID]
     Q = alpha * pred[qcols].to_numpy()
@@ -237,7 +259,9 @@ def run_pillar2(pred: pd.DataFrame, national_mean_mw: float, pi_base: float = 10
     tau = np.clip(c_u / (c_u + c_o), 0.15, 0.85)
     bid_dyn = interp_quantile(Q, tau)
     bid_p50 = alpha * pred["load_q50"].to_numpy()
-    bid_static = interp_quantile(Q, np.full(len(Q), float(np.mean(tau))))
+    tau_static = float(np.mean(tau)) if static_tau is None else float(static_tau)
+    bid_static = interp_quantile(Q, np.full(len(Q), tau_static))
+    bid_naive = alpha * pred["load_B0_Seasonal_Naive"].to_numpy() if "load_B0_Seasonal_Naive" in pred else None
     pen_p50 = realised_penalty(load, bid_p50, price, pi_base, asym)
     pen_dyn = realised_penalty(load, bid_dyn, price, pi_base, asym)
     pen_static = realised_penalty(load, bid_static, price, pi_base, asym)
@@ -252,11 +276,18 @@ def run_pillar2(pred: pd.DataFrame, national_mean_mw: float, pi_base: float = 10
         "annual_saving_eur": float(savings.sum()),
         "saving_pct_of_penalty": float(100 * savings.sum() / daily["p50"].sum()),
         "mean_tau": float(np.mean(tau)),
+        "static_tau": tau_static,
+        "static_tau_source": ("2024 realised cost structure, fixed before the test year" if static_tau is not None
+                              else "2025 mean of the dynamic tau (in-sample)"),
         "static_tau_saving_eur": static_saving,
         "dynamic_regime_uplift_eur": float(savings.sum() - static_saving),
         "dynamic_share_of_saving_pct": float(100 * (savings.sum() - static_saving) / savings.sum()) if savings.sum() else 0.0,
         "tau_share_above_median": float(np.mean(tau > 0.5)),
+        "reference_bid": "P50 of the same load forecast",
     }
+    if bid_naive is not None:
+        out["annual_penalty_naive_d7_bid_eur"] = float(realised_penalty(load, bid_naive, price, pi_base, asym).sum())
+        out["annual_saving_vs_naive_d7_bid_eur"] = out["annual_penalty_naive_d7_bid_eur"] - out["annual_penalty_dynamic_eur"]
     if with_bootstrap:
         out.update(bootstrap_summary(savings.to_numpy()))
         cv_p50, cv_dyn = var_cvar(-daily["p50"].to_numpy()), var_cvar(-daily["dyn"].to_numpy())
@@ -267,6 +298,79 @@ def run_pillar2(pred: pd.DataFrame, national_mean_mw: float, pi_base: float = 10
     series = pd.Series(tau, index=pred.index, name="hedge_tau")
     return series, {"summary": out, "daily": daily.assign(saving=savings), "bid_dyn": bid_dyn, "bid_p50": bid_p50,
                     "bid_static": bid_static}
+
+
+def financial_summary(p1: dict, p2: dict, sens: dict, asset: dict) -> dict:
+    """Engine 3 money block for metrics_summary.json, with every reference point named.
+
+    ``ml_alpha_vs_naive_desk_eur`` keeps its historical key: it adds the battery uplift (reference: the
+    same MILP on the D-7 price) and the hedge saving (reference: the P50 bid of the same forecast), so it
+    mixes two references. ``ml_alpha_components`` names both, and ``ml_alpha_single_reference`` restates
+    the total against one D-7 desk, gross and net of the same wear cost.
+    """
+    wear = p1["wear_sensitivity"]
+    base_wear = f"{asset['wear_cost_eur_mwh']:g}"
+    comp = {
+        "battery_uplift_vs_d7_price_plan_eur": p1["ml_uplift_vs_naive_eur"],
+        "battery_uplift_vs_d7_price_plan_net_wear_eur": p1["ml_uplift_vs_naive_net_wear_eur"],
+        "hedge_saving_vs_p50_bid_eur": p2["annual_saving_eur"],
+        "wear_cost_eur_mwh_per_leg": asset["wear_cost_eur_mwh"],
+        "references": "battery: same MILP on the D-7 price; hedge: P50 bid of the same load forecast",
+    }
+    single = None
+    if "annual_saving_vs_naive_d7_bid_eur" in p2:
+        single = {
+            "reference": "one D-7 desk: D-7 price for the battery plan, D-7 load for the bid",
+            "gross_eur": p1["ml_uplift_vs_naive_eur"] + p2["annual_saving_vs_naive_d7_bid_eur"],
+            "net_wear_eur": p1["ml_uplift_vs_naive_net_wear_eur"] + p2["annual_saving_vs_naive_d7_bid_eur"],
+            "by_wear_cost_eur": {k: v["ml_uplift_net_eur"] + p2["annual_saving_vs_naive_d7_bid_eur"] for k, v in wear.items()},
+        }
+    return {
+        "pillar1_spot_arbitrage": p1,
+        "pillar2_quantile_hedge": p2,
+        "sensitivity_matrix": sens,
+        "combined_annual_value_eur": p1["annual_gain_eur"] + p2["annual_saving_eur"],
+        "ml_alpha_vs_naive_desk_eur": p1["ml_uplift_vs_naive_eur"] + p2["annual_saving_eur"],
+        "ml_alpha_reference_note": "two references: battery vs the D-7 price plan, hedge vs the P50 bid",
+        "ml_alpha_components": comp,
+        "ml_alpha_single_reference": single,
+        "combined_net_wear_range_eur": [
+            min(v["net_gain_eur"] for v in wear.values()) + p2["annual_saving_eur"],
+            max(v["net_gain_eur"] for v in wear.values()) + p2["annual_saving_eur"]],
+        "combined_net_wear_base_eur": wear[base_wear]["net_gain_eur"] + p2["annual_saving_eur"] if base_wear in wear else None,
+        "asset": asset,
+    }
+
+
+def engine3_kpis(fin: dict) -> dict:
+    """Engine 3 entries of ``headline_kpis`` (shared by the pipeline and ``scripts/refresh_decisions.py``)."""
+    p1, p2 = fin["pillar1_spot_arbitrage"], fin["pillar2_quantile_hedge"]
+    single = fin.get("ml_alpha_single_reference") or {}
+    return {
+        "pillar1_annual_eur": p1["annual_gain_eur"],
+        "pillar1_ci95_low_eur": p1["bootstrap_ci95"][0],
+        "pillar1_ci95_high_eur": p1["bootstrap_ci95"][1],
+        "oracle_capture_pct": p1["oracle_capture_ratio_pct"],
+        "pillar2_annual_eur": p2["annual_saving_eur"],
+        "pillar2_ci95_low_eur": p2["bootstrap_ci95"][0],
+        "pillar2_ci95_high_eur": p2["bootstrap_ci95"][1],
+        "combined_annual_eur": fin["combined_annual_value_eur"],
+        "combined_net_wear_low_eur": fin["combined_net_wear_range_eur"][0],
+        "combined_net_wear_high_eur": fin["combined_net_wear_range_eur"][1],
+        "pillar1_naive_dispatch_eur": p1["naive_dispatch_gain_eur"],
+        "pillar1_ml_uplift_eur": p1["ml_uplift_vs_naive_eur"],
+        "pillar1_ml_uplift_net_wear_eur": p1["ml_uplift_vs_naive_net_wear_eur"],
+        "pillar1_ml_uplift_ci95_low_eur": p1["ml_uplift_bootstrap_ci95"][0],
+        "naive_oracle_capture_pct": p1["naive_oracle_capture_pct"],
+        "pillar1_cycles": p1["equivalent_full_cycles"],
+        "pillar2_dynamic_uplift_eur": p2["dynamic_regime_uplift_eur"],
+        "pillar2_static_tau_eur": p2["static_tau_saving_eur"],
+        "pillar2_static_tau": p2["static_tau"],
+        "pillar2_saving_vs_naive_d7_bid_eur": p2.get("annual_saving_vs_naive_d7_bid_eur"),
+        "ml_alpha_total_eur": fin["ml_alpha_vs_naive_desk_eur"],
+        "ml_alpha_single_reference_gross_eur": single.get("gross_eur"),
+        "ml_alpha_single_reference_net_wear_eur": single.get("net_wear_eur"),
+    }
 
 
 def sensitivity_matrix(pred: pd.DataFrame, national_mean_mw: float) -> dict:

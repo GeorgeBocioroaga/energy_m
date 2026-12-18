@@ -32,7 +32,9 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from src import config as C  # noqa: E402
-from src.decision_engine import run_pillar1, run_pillar2, sensitivity_matrix  # noqa: E402
+from src.decision_engine import (  # noqa: E402
+    engine3_kpis, ex_ante_static_tau, financial_summary, run_pillar1, run_pillar2, sensitivity_matrix,
+)
 from src.econometrics import acf_pacf, ljung_box, stationarity_tests, stl_decomposition  # noqa: E402
 from src.explainability import daily_top_drivers, error_heatmap, global_importance, hourly_top_drivers, shap_ensemble  # noqa: E402
 from src.features import build_features, feature_columns, run_three_stage_selection, save_selection  # noqa: E402
@@ -41,7 +43,7 @@ from src.ml_core import set_global_seed  # noqa: E402
 from src.models_demand import run_demand_engine  # noqa: E402
 from src.models_price import run_price_engine  # noqa: E402
 from src.preprocessing import build_clean_dataset  # noqa: E402
-from src.validation import walk_forward_folds  # noqa: E402
+from src.validation import holdout_refit_report, walk_forward_folds  # noqa: E402
 
 FIGURE_CONTEXT_PATH = C.PROCESSED_DIR / "figure_context.pkl"
 SELECTION_PATH = C.REPORTS_DIR / "feature_selection.json"
@@ -131,7 +133,8 @@ def main(argv=None) -> dict:
 
     # ---------------------------------------------------------------- Wave 5: engine 3
     pred, p1 = run_pillar1(pred, pri["validation"])
-    tau, p2 = run_pillar2(pred, forensic["national_mean_load_mw"])
+    tau_2024 = ex_ante_static_tau(clean.loc[clean["ts_local"].dt.year == C.TEST_YEAR - 1, "price_eur_mwh"].to_numpy())
+    tau, p2 = run_pillar2(pred, forensic["national_mean_load_mw"], static_tau=tau_2024)
     pred["hedge_tau"] = tau.values
     pred["portfolio_load_mw"] = p2["summary"]["scale_alpha"] * pred["y_load"]
     pred["bid_p50_mw"], pred["bid_dynamic_mw"] = p2["bid_p50"], p2["bid_dyn"]
@@ -194,18 +197,9 @@ def main(argv=None) -> dict:
 
     # ---------------------------------------------------------------- metrics summary
     dm, pm = dem["metrics"], pri["metrics"]
-    fin = {
-        "pillar1_spot_arbitrage": p1["summary"],
-        "pillar2_quantile_hedge": p2["summary"],
-        "sensitivity_matrix": sens,
-        "combined_annual_value_eur": p1["summary"]["annual_gain_eur"] + p2["summary"]["annual_saving_eur"],
-        "ml_alpha_vs_naive_desk_eur": p1["summary"]["ml_uplift_vs_naive_eur"] + p2["summary"]["annual_saving_eur"],
-        "combined_net_wear_range_eur": [
-            min(v["net_gain_eur"] for v in p1["summary"]["wear_sensitivity"].values()) + p2["summary"]["annual_saving_eur"],
-            max(v["net_gain_eur"] for v in p1["summary"]["wear_sensitivity"].values()) + p2["summary"]["annual_saving_eur"]],
-        "asset": {"power_mw": C.FLEX_POWER_MW, "capacity_mwh": C.FLEX_CAPACITY_MWH, "roundtrip_eff": C.FLEX_ROUNDTRIP_EFF,
-                  "wear_cost_eur_mwh": C.WEAR_COST_EUR_MWH},
-    }
+    fin = financial_summary(p1["summary"], p2["summary"], sens,
+                            {"power_mw": C.FLEX_POWER_MW, "capacity_mwh": C.FLEX_CAPACITY_MWH,
+                             "roundtrip_eff": C.FLEX_ROUNDTRIP_EFF, "wear_cost_eur_mwh": C.WEAR_COST_EUR_MWH})
     gem_summary = summarize_briefings(gem)
     y25 = forensic["annual_regimes"]["2025"]
     kpis = {
@@ -222,24 +216,7 @@ def main(argv=None) -> dict:
         "price_picp80_pct": 100 * pm["intervals_2025_calibrated"]["picp_80"],
         "neg_price_roc_auc": pm["classifiers"]["negative"]["roc_auc"],
         "spike_roc_auc": pm["classifiers"]["spike"]["roc_auc"],
-        "pillar1_annual_eur": p1["summary"]["annual_gain_eur"],
-        "pillar1_ci95_low_eur": p1["summary"]["bootstrap_ci95"][0],
-        "pillar1_ci95_high_eur": p1["summary"]["bootstrap_ci95"][1],
-        "oracle_capture_pct": p1["summary"]["oracle_capture_ratio_pct"],
-        "pillar2_annual_eur": p2["summary"]["annual_saving_eur"],
-        "pillar2_ci95_low_eur": p2["summary"]["bootstrap_ci95"][0],
-        "pillar2_ci95_high_eur": p2["summary"]["bootstrap_ci95"][1],
-        "combined_annual_eur": fin["combined_annual_value_eur"],
-        "combined_net_wear_low_eur": fin["combined_net_wear_range_eur"][0],
-        "combined_net_wear_high_eur": fin["combined_net_wear_range_eur"][1],
-        "pillar1_naive_dispatch_eur": p1["summary"]["naive_dispatch_gain_eur"],
-        "pillar1_ml_uplift_eur": p1["summary"]["ml_uplift_vs_naive_eur"],
-        "pillar1_ml_uplift_ci95_low_eur": p1["summary"]["ml_uplift_bootstrap_ci95"][0],
-        "naive_oracle_capture_pct": p1["summary"]["naive_oracle_capture_pct"],
-        "pillar1_cycles": p1["summary"]["equivalent_full_cycles"],
-        "pillar2_dynamic_uplift_eur": p2["summary"]["dynamic_regime_uplift_eur"],
-        "pillar2_static_tau_eur": p2["summary"]["static_tau_saving_eur"],
-        "ml_alpha_total_eur": fin["ml_alpha_vs_naive_desk_eur"],
+        **engine3_kpis(fin),
         "nonpositive_hours_2025": y25["non_positive_hours"],
         "negative_hours_2025": y25["negative_hours"],
         "mean_price_2025": y25["mean_price"],
@@ -250,10 +227,12 @@ def main(argv=None) -> dict:
     summary = {
         "project": {"title": C.PROJECT_TITLE, "author": C.AUTHOR, "dataset": C.KAGGLE_DATASET_SLUG,
                     "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "seed": C.SEED,
-                    "cutoff": "D-1 10:00 Europe/Berlin", "holdout": "2025 (8,760 h), quarterly expanding refits, 48 h embargo"},
+                    "cutoff": "D-1 10:00 Europe/Berlin", "holdout": ("2025 (8,760 h), quarterly expanding refits: each refit also trains on the 2025 hours "
+                                "before its quarter, with a 48 h embargo")},
         "headline_kpis": kpis,
+        "holdout_refits": holdout_refit_report(F),
         "data": {k: forensic[k] for k in ("raw_rows", "clean_rows", "D2_boundary_rows_dropped", "D3_ntc_nulls", "D3_ntc_null_pct",
-                                          "D4_commodity_nulls_before", "D5_load_forecast_nulls", "D6_nuclear_phaseout",
+                                          "D4_commodity_nulls_before", "D4_warmup_backfilled_hours", "D5_load_forecast_nulls", "D6_nuclear_phaseout",
                                           "annual_regimes", "national_mean_load_mw",
                                           "national_mean_load_all_years_mw")},
         "econometrics": econ,

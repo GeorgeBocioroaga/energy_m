@@ -69,3 +69,21 @@ def holdout_quarterly_folds(frame: pd.DataFrame, uniform: bool = False) -> list[
     """Production cadence for the 2025 holdout: expanding quarterly refits, each trained only
     on data delivered >= 48 h before the quarter starts (no 2025 label of the quarter is seen)."""
     return [_make_fold(frame, f"2025 Q{i + 1}", a, b, uniform) for i, (a, b) in enumerate(HOLDOUT_QUARTERS)]
+
+
+def holdout_refit_report(frame: pd.DataFrame) -> list[dict]:
+    """What each 2025 refit trained on, for the reports: training rows from the test year and the real gap.
+
+    The embargo is set in local delivery days, so its length in UTC hours moves with the clock change:
+    the refit for 1 April trains up to 29 March and the gap to the first scored hour is 47 h, not 48 h.
+    """
+    out = []
+    ts = pd.to_datetime(frame["ts_utc"], utc=True)
+    for f in holdout_quarterly_folds(frame):
+        tr_ts, va_ts = ts.iloc[f.train_idx], ts.iloc[f.val_idx]
+        out.append({
+            "quarter": f.name, "val_start": str(f.val_start.date()), "train_last_delivery_day": str((f.train_end - pd.Timedelta(days=1)).date()),
+            "train_hours_from_test_year": int((frame["delivery_date"].iloc[f.train_idx].dt.year == TEST_YEAR).sum()),
+            "gap_hours_utc": float((va_ts.min() - (tr_ts.max() + pd.Timedelta(hours=1))).total_seconds() / 3600),
+        })
+    return out

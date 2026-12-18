@@ -2,11 +2,11 @@
   "sdk": "google-genai >= 3.5.0",
   "key_present": true,
   "all_live": true,
-  "served_from": "live_api",
+  "served_from": "verified_cache",
   "briefings": {
     "solar_negative_cliff": {
       "mode": "live_gemini",
-      "generated_utc": "2026-12-18T11:04:11Z",
+      "generated_utc": "2026-12-18T16:35:19Z",
       "models": {
         "decision": "gemini-decision-1",
         "reasoning": "gemini-4-hydrogen",
@@ -17,7 +17,9 @@
       },
       "reasoning_model_used": "gemini-3.5-flash-lite",
       "failover_notes": [
-        "gemini-4-hydrogen HTTP 429 (quota or rate limit), switched to gemini-3.5-flash-lite"
+        "gemini-4-hydrogen timed out, switched to gemini-3.5-flash-lite",
+        "gemini-4-hydrogen timed out, switched to gemini-3.5-flash-lite",
+        "gemini-4-hydrogen timed out, switched to gemini-3.5-flash-lite"
       ],
       "packet": {
         "delivery_date": "2025-05-11",
@@ -143,36 +145,62 @@
             20,
             21
           ],
-          "expected_gain_eur": 51319
+          "expected_gain_eur": 51319,
+          "hourly_net_mw": [
+            -100.0,
+            -91.8,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            17.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            0.0,
+            0.0,
+            0.0,
+            -100.0,
+            -100.0,
+            -100.0,
+            17.6,
+            100.0
+          ]
         }
       },
-      "packet_hash": "ed5a4421dfa946a632f29ea7262d392b4ed1a169d0d1de0db12032f733b38be7",
+      "packet_hash": "82b999d19576a368d87425e52c931988056875d869b7a70d6cb53fc1df6eeefb",
       "risk_gate": {
         "desk_execution_regime": "opportunistic_flex",
         "desk_execution_probabilities": {
-          "standard_execution": 0.01170119102326263,
-          "scarcity_protocol": 0.01703754163353157,
-          "opportunistic_flex": 0.9499410361273851,
-          "defensive_hedge": 0.021320231215820756
+          "defensive_hedge": 0.021724892028694966,
+          "opportunistic_flex": 0.9602696953878845,
+          "scarcity_protocol": 0.010509822901808782,
+          "standard_execution": 0.007495589681611765
         },
-        "trigger_industrial_load_shift": 0.9410012537994329,
-        "tail_risk_severity": 1.221379475672847,
+        "trigger_industrial_load_shift": 0.9344081401554268,
+        "tail_risk_severity": 1.3957216740704739,
         "source": "gemini-decision-1 (v1beta decisions)"
       },
       "memo": {
-        "headline": "Solar Negative Cliff Drives Deep Midday Charging and Evening Peak Discharge",
+        "headline": "Desk Note: Solar Negative Cliff and Opportunistic Flex Execution for 2025-05-11",
         "market_regime": "solar_cannibalization",
         "risk_level": 1,
-        "executive_summary": "We face a solar negative cliff with a residual load forecast dropping to -2.18 GW and a solar peak of 45.37 GW. The battery plan will charge 11-15h and 22-23h into the negative prices (block 10-16h median price is EUR -33.11/MWh with 100% non-positive price probability), and discharge 00-01h and 19-21h into the peaks (block 00-06h price P90 is EUR 89.70/MWh and block 16-21h price P90 is EUR 71.06/MWh). We capture an expected gain of EUR 51,319 using our opportunistic flex strategy with 95% regime odds and a 94% industrial load-shift trigger.",
+        "executive_summary": "Executing Opportunistic Flex strategy with 96% regime odds under a solar negative cliff scenario. The residual load forecast reaches a minimum of -2.18 GW and a maximum of 29.53 GW, with solar peaking at 45.37 GW and wind averaging 11.66 GW. The 7-day price anchor is EUR 78.88/MWh and gas SRMC is EUR 72.32/MWh. The battery MILP schedule dictates discharging during delivery hours 00-01h (hours 0, 1), charging during delivery hours 11-15h (hours 11, 12, 13, 14, 15) to absorb negative pricing down to a p10 of EUR -78.8/MWh, discharging during 19-21h (hours 19, 20, 21), and charging during 22-23h (hours 22, 23) to capture an expected gain of EUR 51,319.",
         "block_orders": [
           {
             "block": "00-06",
-            "action": "BUY_UPPER_QUANTILE",
-            "volume_mw": 680.5,
+            "action": "REDUCE_TO_LOWER_QUANTILE",
+            "volume_mw": 653.9,
             "recommended_quantile_tau": 0.738,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": -32.0,
-            "rationale": "High morning residual load and P90 price of EUR 89.70/MWh prompt discharging to capture high prices."
+            "rationale": "Discharging via flex dispatch during early hours with p50 price at EUR 72.93/MWh and mean hedge tau 74%."
           },
           {
             "block": "06-10",
@@ -181,54 +209,77 @@
             "recommended_quantile_tau": 0.467,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 0.0,
-            "rationale": "Moderate ramp with a 59.1% probability of non-positive prices; holding median volume with neutral flex dispatch."
+            "rationale": "Neutral flex dispatch during transition period with p50 price at EUR 26.41/MWh and 59% probability of nonpositive prices."
           },
           {
             "block": "10-16",
-            "action": "REDUCE_TO_LOWER_QUANTILE",
-            "volume_mw": 771.6,
+            "action": "BUY_UPPER_QUANTILE",
+            "volume_mw": 800.5,
             "recommended_quantile_tau": 0.15,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 69.5,
-            "rationale": "Solar cannibalization creates heavy negative pricing with a median price of EUR -33.11/MWh and 100% non-positive price probability; aggressive charging."
+            "rationale": "Heavy charging during solar peak with 100% probability of nonpositive prices and p50 price at EUR -33.11/MWh."
           },
           {
             "block": "16-21",
-            "action": "BUY_UPPER_QUANTILE",
-            "volume_mw": 865.9,
+            "action": "REDUCE_TO_LOWER_QUANTILE",
+            "volume_mw": 821.1,
             "recommended_quantile_tau": 0.515,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": -40.0,
-            "rationale": "Evening ramp with P90 price at EUR 71.06/MWh; discharging to shave peak costs."
+            "rationale": "Discharging during ramp down with p50 price at EUR 46.70/MWh and 95% probability of nonpositive prices."
           },
           {
             "block": "21-24",
             "action": "BUY_UPPER_QUANTILE",
-            "volume_mw": 859.0,
+            "volume_mw": 825.1,
             "recommended_quantile_tau": 0.722,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 5.9,
-            "rationale": "End of day stabilization with P90 price at EUR 90.41/MWh, returning state of charge to baseline."
+            "rationale": "Final block charging support with p50 price at EUR 65.44/MWh and mean hedge tau 72%."
           }
         ],
-        "hedging_instruction": "Execute portfolio procurement targeting the P10-P90 conformal load band with quantile tau dynamically adjusted per block. Maintain zero net state of charge deviation by day end and strictly respect the MILP schedule for charging during negative solar hours and discharging during evening ramps.",
+        "hedging_instruction": "Maintain robust limit price caps at a minimum of EUR 500/MWh across all blocks to ensure firm load delivery without curtailment, capturing the EUR 51,319 expected arbitrage gain.",
         "key_risks": [
-          "Steep solar negative cliff causing midday price collapse down to EUR -78.80/MWh",
-          "Rapid ramp rate transitions between solar oversupply and evening peak demand",
-          "Uncertainty in wind generation averaging 11.66 GW affecting residual load forecast"
+          "Solar over-generation driving extreme negative pricing down to EUR -78.8/MWh during midday blocks.",
+          "Ramp-rate friction during sudden transition from negative solar prices to evening peak demand.",
+          "Tail-risk severity rated at 1.4 with an industrial load-shift trigger of 93%."
         ],
         "cited_figures": [
-          "EUR 51,319",
+          "1000.0 MW",
+          "100.0 MW",
+          "57.18 EUR/MWh",
+          "72.93 EUR/MWh",
+          "89.7 EUR/MWh",
+          "-1.41 EUR/MWh",
+          "26.41 EUR/MWh",
+          "57.76 EUR/MWh",
+          "-78.8 EUR/MWh",
+          "-33.11 EUR/MWh",
+          "-9.42 EUR/MWh",
+          "19.22 EUR/MWh",
+          "46.7 EUR/MWh",
+          "71.06 EUR/MWh",
+          "42.5 EUR/MWh",
+          "65.44 EUR/MWh",
+          "90.41 EUR/MWh",
+          "72.32 EUR/MWh",
           "-2.18 GW",
+          "29.53 GW",
           "45.37 GW",
           "11.66 GW",
+          "78.88 EUR/MWh",
+          "EUR 51,319",
+          "96%",
+          "2%",
+          "1%",
+          "93%",
+          "1.4",
+          "59%",
+          "100%",
           "95%",
-          "94%",
-          "EUR -33.11/MWh",
-          "EUR 89.70/MWh",
-          "EUR 71.06/MWh",
-          "EUR 90.41/MWh",
-          "EUR -78.80/MWh"
+          "0%",
+          "0%"
         ]
       },
       "guardrail_audit": {
@@ -257,12 +308,12 @@
           {
             "check": "flex_state_of_charge_within_capacity",
             "passed": true,
-            "detail": "block SoC path 0..400 MWh vs capacity 400 MWh"
+            "detail": "hourly SoC 0.0..400.0 MWh vs capacity 400 MWh"
           },
           {
             "check": "flex_daily_energy_balance",
             "passed": true,
-            "detail": "end of day 208 MWh vs start 200 MWh"
+            "detail": "end of day 200.0 MWh vs start 200 MWh"
           },
           {
             "check": "flex_consistent_with_milp_schedule",
@@ -300,6 +351,11 @@
             "detail": ""
           },
           {
+            "check": "numbers_in_prose_traceable_to_packet",
+            "passed": true,
+            "detail": ""
+          },
+          {
             "check": "risk_level_in_[0,3]",
             "passed": true,
             "detail": ""
@@ -310,7 +366,7 @@
     },
     "winter_dunkelflaute_peak": {
       "mode": "live_gemini",
-      "generated_utc": "2026-12-18T11:02:35Z",
+      "generated_utc": "2026-12-18T16:35:38Z",
       "models": {
         "decision": "gemini-decision-1",
         "reasoning": "gemini-4-hydrogen",
@@ -321,7 +377,7 @@
       },
       "reasoning_model_used": "gemini-3.5-flash-lite",
       "failover_notes": [
-        "gemini-4-hydrogen HTTP 429 earlier in this run, switched to gemini-3.5-flash-lite"
+        "gemini-4-hydrogen timed out, switched to gemini-3.5-flash-lite"
       ],
       "packet": {
         "delivery_date": "2025-01-20",
@@ -452,27 +508,53 @@
             18,
             19
           ],
-          "expected_gain_eur": 45409
+          "expected_gain_eur": 45409,
+          "hourly_net_mw": [
+            0.0,
+            0.0,
+            8.5,
+            100.0,
+            100.0,
+            0.0,
+            0.0,
+            -100.0,
+            -100.0,
+            -100.0,
+            0.0,
+            100.0,
+            100.0,
+            100.0,
+            26.1,
+            0.0,
+            -83.7,
+            -100.0,
+            -100.0,
+            -100.0,
+            0.0,
+            8.5,
+            100.0,
+            100.0
+          ]
         }
       },
-      "packet_hash": "fd87c80868fee2126446399cbcbe9ad5997f6962738fd9a6daece15ed0b4201b",
+      "packet_hash": "e1f15477959a649c4898d20933268506ad81702d05c1280cda460f6145d54b56",
       "risk_gate": {
         "desk_execution_regime": "scarcity_protocol",
         "desk_execution_probabilities": {
-          "opportunistic_flex": 0.010383869836113495,
-          "standard_execution": 0.024962408175593614,
-          "defensive_hedge": 0.1011404782806821,
-          "scarcity_protocol": 0.8635132437076108
+          "defensive_hedge": 0.10846817210155346,
+          "opportunistic_flex": 0.011522478766656161,
+          "scarcity_protocol": 0.8564436541661754,
+          "standard_execution": 0.023565694965615187
         },
-        "trigger_industrial_load_shift": 0.8066680311101967,
-        "tail_risk_severity": 2.5635157677740232,
+        "trigger_industrial_load_shift": 0.9351810621620402,
+        "tail_risk_severity": 2.513067338345483,
         "source": "gemini-decision-1 (v1beta decisions)"
       },
       "memo": {
-        "headline": "Scarcity Protocol Active: Winter Dunkelflaute Driving Peak Prices and Tight Reserves",
+        "headline": "Winter Dunkelflaute Scarcity Protocol Active: Extreme Residual Load and Tight Margins",
         "market_regime": "scarcity_dunkelflaute",
         "risk_level": 3,
-        "executive_summary": "We are operating under Scarcity Protocol for delivery date 2025-01-20 due to extreme winter dunkelflaute conditions, with wind generation averaging 3.97 GW and residual load peaking at 67.19 GW. The battery plan requires us to charge 00-06h (specifically hours 2, 3, and 4), charge 10-16h (specifically hours 11, 12, 13, and 14), and charge 21-24h (specifically hours 21, 22, and 23) to capture lower price points before discharging 06-10h and 16-21h (specifically hours 7, 8, 9, 16, 17, 18, and 19) into the severe price spikes where P(price > 150) reaches 100% and median prices exceed EUR 200/MWh. This optimized flex schedule targets an expected gain of EUR 45,409 while honoring state-of-charge boundaries and returning to the start level by midnight.",
+        "executive_summary": "Scarcity Protocol is active with a 86% regime probability under severe winter dunkelflaute conditions, driven by a residual load forecast ranging from 40.89 GW to 67.19 GW and low wind mean of 3.97 GW. The battery MILP schedule locks in an expected gain of EUR 45,409 by charging during hours 02-04h, 11-14h, and 21-23h leveraging moderate prices and higher quantiles, while discharging during peak scarcity hours 07-09h and 16-19h to capture extreme price spikes where P(price > 150) reaches 100%.",
         "block_orders": [
           {
             "block": "00-06",
@@ -481,7 +563,7 @@
             "recommended_quantile_tau": 0.81,
             "limit_price_cap_eur_mwh": 4000.0,
             "flex_dispatch_mw": 34.8,
-            "rationale": "Scarcity Protocol mandates a technical ceiling bid of EUR 4,000/MWh to ensure full coverage of our residual load forecast. We charge the battery during early hours (hours 2, 3, 4) at a block-average flex dispatch of 34.8 MW to absorb lower pricing."
+            "rationale": "Base overnight load with moderate prices where P(price > 150) is 14% and charging runs during hours 02-04h under the MILP schedule."
           },
           {
             "block": "06-10",
@@ -490,7 +572,7 @@
             "recommended_quantile_tau": 0.85,
             "limit_price_cap_eur_mwh": 4000.0,
             "flex_dispatch_mw": -75.0,
-            "rationale": "Extreme morning peak with 100% probability of prices exceeding EUR 150/MWh and a P90 price of EUR 269.35/MWh. We discharge the battery (hours 7, 8, 9) at -75.0 MW to capture high value and mitigate risk under the Scarcity Protocol."
+            "rationale": "Morning peak scarcity block with P(price > 150) at 100% and discharge active during hours 07-09h; technical ceiling applied."
           },
           {
             "block": "10-16",
@@ -499,7 +581,7 @@
             "recommended_quantile_tau": 0.85,
             "limit_price_cap_eur_mwh": 4000.0,
             "flex_dispatch_mw": 54.3,
-            "rationale": "Midday block with high residual load and 86% spike probability. We capture a second charging window during hours 11, 12, 13, and 14 with a net dispatch of 54.3 MW, bidding at the EUR 4,000/MWh technical ceiling."
+            "rationale": "Midday block with P(price > 150) at 86%, supporting charging during hours 11-14h under the MILP optimization plan."
           },
           {
             "block": "16-21",
@@ -508,7 +590,7 @@
             "recommended_quantile_tau": 0.85,
             "limit_price_cap_eur_mwh": 4000.0,
             "flex_dispatch_mw": -76.7,
-            "rationale": "Evening peak features a P90 price of EUR 317.36/MWh and 100% spike probability. We discharge heavily during hours 16, 17, 18, and 19 at -76.7 MW under the Scarcity Protocol."
+            "rationale": "Evening peak block with P(price > 150) at 100% and heavy battery discharge scheduled across hours 16-19h; technical ceiling applied."
           },
           {
             "block": "21-24",
@@ -517,24 +599,38 @@
             "recommended_quantile_tau": 0.842,
             "limit_price_cap_eur_mwh": 4000.0,
             "flex_dispatch_mw": 69.5,
-            "rationale": "Late night demand remains elevated with a 64% spike probability. We execute the final charging cycle in hours 21, 22, and 23 at 69.5 MW to normalize the state of charge back to the required daily starting level."
+            "rationale": "Late night block with P(price > 150) at 64% supporting charging during hours 21-23h to reset state of charge."
           }
         ],
-        "hedging_instruction": "Submit all orders with the technical ceiling cap of EUR 4,000/MWh to guarantee execution against severe curtailment risks during the Scarcity Protocol. Strictly follow the MILP hourly charge and discharge schedule to secure the expected gain of EUR 45,409.",
+        "hedging_instruction": "Execute all block orders at the technical ceiling of EUR 4,000 per MWh to ensure 100% firm clearing under Scarcity Protocol conditions without curtailing hedge volumes.",
         "key_risks": [
-          "Severe wind deficit resulting in an average wind generation of only 3.97 GW.",
-          "Residual load reaching a maximum of 67.19 GW, driving extreme price volatility.",
-          "Probability of scarcity spikes at 100% for morning and evening peak blocks.",
-          "Gas-fired SRMC at EUR 94.87/MWh serving as a firm baseline floor for thermal generation costs."
+          "Severe residual load reaching 67.19 GW leading to extreme price spikes",
+          "Low wind mean of 3.97 GW exacerbating thermal generation dependence",
+          "High industrial load-shift trigger probability of 94%"
         ],
         "cited_figures": [
-          "EUR 45,409",
-          "EUR 4,000/MWh",
-          "3.97 GW",
+          "1000.0 MW",
+          "100.0 MW",
+          "400 MWh",
+          "86%",
+          "11%",
+          "2%",
+          "1%",
+          "94%",
+          "2.5",
+          "40.89 GW",
           "67.19 GW",
           "17.47 GW",
-          "EUR 94.87/MWh",
-          "EUR 147.11/MWh"
+          "3.97 GW",
+          "94.87 EUR",
+          "147.11 EUR/MWh",
+          "18.9 EUR/MWh",
+          "11.58 EUR/MWh",
+          "6.53 EUR/MWh",
+          "-2.31 EUR/MWh",
+          "1.91 EUR/MWh",
+          "EUR 45,409",
+          "4000 EUR/MWh"
         ]
       },
       "guardrail_audit": {
@@ -563,12 +659,12 @@
           {
             "check": "flex_state_of_charge_within_capacity",
             "passed": true,
-            "detail": "block SoC path 0..400 MWh vs capacity 400 MWh"
+            "detail": "hourly SoC -0.0..400.0 MWh vs capacity 400 MWh"
           },
           {
             "check": "flex_daily_energy_balance",
             "passed": true,
-            "detail": "end of day 200 MWh vs start 200 MWh"
+            "detail": "end of day 199.9 MWh vs start 200 MWh"
           },
           {
             "check": "flex_consistent_with_milp_schedule",
@@ -606,6 +702,11 @@
             "detail": ""
           },
           {
+            "check": "numbers_in_prose_traceable_to_packet",
+            "passed": true,
+            "detail": ""
+          },
+          {
             "check": "risk_level_in_[0,3]",
             "passed": true,
             "detail": ""
@@ -616,7 +717,7 @@
     },
     "high_wind_export_surge": {
       "mode": "live_gemini",
-      "generated_utc": "2026-12-18T11:02:40Z",
+      "generated_utc": "2026-12-18T16:36:16Z",
       "models": {
         "decision": "gemini-decision-1",
         "reasoning": "gemini-4-hydrogen",
@@ -627,7 +728,8 @@
       },
       "reasoning_model_used": "gemini-3.5-flash-lite",
       "failover_notes": [
-        "gemini-4-hydrogen HTTP 429 earlier in this run, switched to gemini-3.5-flash-lite"
+        "gemini-4-hydrogen timed out, switched to gemini-3.5-flash-lite",
+        "gemini-4-hydrogen timed out, switched to gemini-3.5-flash-lite"
       ],
       "packet": {
         "delivery_date": "2025-10-24",
@@ -763,88 +865,124 @@
             19,
             20
           ],
-          "expected_gain_eur": 29592
+          "expected_gain_eur": 29592,
+          "hourly_net_mw": [
+            -100.0,
+            -76.2,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            0.0,
+            -100.0,
+            -100.0,
+            -100.0,
+            -83.7,
+            17.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            0.0,
+            -100.0,
+            -100.0,
+            -100.0,
+            -83.7,
+            8.5,
+            100.0,
+            100.0
+          ]
         }
       },
-      "packet_hash": "a9334bb576a69ae93f480027d68571ab12fbf44bf7e85887b5618d9e74ad7c1f",
+      "packet_hash": "46864926cda2a3a0c32f3afe8b99e24b116bb14f62962fb77c983571ad644c93",
       "risk_gate": {
         "desk_execution_regime": "opportunistic_flex",
         "desk_execution_probabilities": {
-          "defensive_hedge": 0.028885324826502915,
-          "scarcity_protocol": 0.015839025985358097,
-          "opportunistic_flex": 0.9375198225148743,
-          "standard_execution": 0.017755826673264495
+          "defensive_hedge": 0.03511589097837186,
+          "opportunistic_flex": 0.938333610394435,
+          "scarcity_protocol": 0.012544642807577049,
+          "standard_execution": 0.014005855819616
         },
-        "trigger_industrial_load_shift": 0.41651270502329324,
-        "tail_risk_severity": 1.1398563867776823,
+        "trigger_industrial_load_shift": 0.5307934512481282,
+        "tail_risk_severity": 0.8373402673056958,
         "source": "gemini-decision-1 (v1beta decisions)"
       },
       "memo": {
-        "headline": "High Wind Export Surge Triggers Opportunistic Flex Strategy on Negative Midday Prices",
+        "headline": "Morning Desk Note: High Wind Export Surge Driving Opportunistic Flex and Negative Pricing",
         "market_regime": "wind_surge",
         "risk_level": 1,
-        "executive_summary": "Under a high wind export surge scenario with a wind mean of 46.85 GW and a residual load forecast minimum of -2.31 GW, we are executing an Opportunistic Flex strategy. We will charge 02-05h, 11-15h, and 21-23h into the negative and low prices (such as EUR 0.89/MWh in block 10-16 and EUR 2.63/MWh in block 00-06), and discharge during the morning and evening peaks 00-01h, 07-10h, and 17-20h (capturing prices up to EUR 33.73/MWh in block 16-21 and EUR 32.85/MWh in block 06-10). The MILP optimization expects a gain of EUR 29,592.",
+        "executive_summary": "Desk execution regime is Opportunistic Flex with a tail-risk severity of 0.8 and industrial load-shift trigger of 53%. The battery plan follows the MILP schedule aiming for an expected gain of EUR 29,592. Charging occurs in hours 02-05h, 11-15h, and 21-23h to capture low or negative prices and high non-positive price probabilities. Discharging occurs in hours 00-01h, 07-10h, and 17-20h to capture higher median price hours like 06-10 and 16-21.",
         "block_orders": [
           {
             "block": "00-06",
             "action": "BUY_UPPER_QUANTILE",
-            "volume_mw": 929.1,
+            "volume_mw": 854.6,
             "recommended_quantile_tau": 0.255,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 37.3,
-            "rationale": "Absorbing low prices with a median price of EUR 2.63/MWh and 51% non-positive price probability."
+            "rationale": "High wind generation drives 51% non-positive price probability and low P50 price of EUR 2.63 per MWh, supporting charging hours with a mean hedge tau of 26%."
           },
           {
             "block": "06-10",
             "action": "REDUCE_TO_LOWER_QUANTILE",
-            "volume_mw": 1120.1,
+            "volume_mw": 1197.6,
             "recommended_quantile_tau": 0.57,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": -75.0,
-            "rationale": "Discharging during morning ramp hours with a P50 price of EUR 32.85/MWh."
+            "rationale": "Higher residual load and P50 price of EUR 32.85 per MWh with 18% non-positive price probability, warranting a discharge posture."
           },
           {
             "block": "10-16",
             "action": "BUY_UPPER_QUANTILE",
-            "volume_mw": 1231.4,
+            "volume_mw": 1151.4,
             "recommended_quantile_tau": 0.24,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 55.6,
-            "rationale": "Charging heavily into the solar and wind midday trough with a P50 price of EUR 0.89/MWh and 71% non-positive price probability."
+            "rationale": "Midday solar peak and high wind output push non-positive price probability to 71% with a P50 price of EUR 0.89 per MWh, favoring charging."
           },
           {
             "block": "16-21",
             "action": "REDUCE_TO_LOWER_QUANTILE",
-            "volume_mw": 1109.3,
+            "volume_mw": 1185.6,
             "recommended_quantile_tau": 0.587,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": -76.7,
-            "rationale": "Discharging into the evening peak with a P50 price of EUR 33.73/MWh and P90 of EUR 64.93/MWh."
+            "rationale": "Evening peak ramps up residual load with P50 price at EUR 33.73 per MWh and 25% non-positive price probability, supporting discharge."
           },
           {
             "block": "21-24",
             "action": "BUY_UPPER_QUANTILE",
-            "volume_mw": 1015.5,
+            "volume_mw": 948.9,
             "recommended_quantile_tau": 0.447,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 69.5,
-            "rationale": "Re-charging late in the evening as residual load eases and prices drop to a P50 of EUR 8.21/MWh."
+            "rationale": "Late night demand dip with 7% non-positive price probability and P50 price of EUR 8.21 per MWh allows final battery recharging."
           }
         ],
-        "hedging_instruction": "Execute day-ahead orders via EPEX SPOT with volume matched to conformal load bands and apply standard caps of EUR 500/MWh since scarcity probabilities remain at 0%.",
+        "hedging_instruction": "Execute firm portfolio procurement using recommended quantiles and set limit price caps to at least EUR 500 per MWh to prevent curtailment against high wind export surge volatility.",
         "key_risks": [
-          "Steep wind generation ramps leading to unexpected deeper negative pricing intervals",
-          "Transmission bottleneck constraints reducing export capacity during peak surge hours",
-          "Forecast deviation in residual load minimums affecting battery state of charge balancing"
+          "Wind generation forecast error impacting residual load minimum of -2.31 GW",
+          "Rapid price swings driven by interaction of residual load and SRMC of gas at EUR 69.82 per MWh",
+          "Negative pricing probability reaching 71% during midday block 10-16"
         ],
         "cited_figures": [
           "EUR 29,592",
-          "46.85 GW",
-          "-2.31 GW",
-          "EUR 0.89/MWh",
-          "EUR 2.63/MWh",
-          "EUR 32.85/MWh",
-          "EUR 33.73/MWh"
+          "53%",
+          "0.8",
+          "51%",
+          "EUR 2.63",
+          "26%",
+          "18%",
+          "EUR 32.85",
+          "71%",
+          "EUR 0.89",
+          "25%",
+          "EUR 33.73",
+          "7%",
+          "EUR 8.21",
+          "EUR 500",
+          "-2.31",
+          "EUR 69.82"
         ]
       },
       "guardrail_audit": {
@@ -873,12 +1011,12 @@
           {
             "check": "flex_state_of_charge_within_capacity",
             "passed": true,
-            "detail": "block SoC path 22..422 MWh vs capacity 400 MWh"
+            "detail": "hourly SoC -0.1..400.0 MWh vs capacity 400 MWh"
           },
           {
             "check": "flex_daily_energy_balance",
             "passed": true,
-            "detail": "end of day 222 MWh vs start 200 MWh"
+            "detail": "end of day 199.9 MWh vs start 200 MWh"
           },
           {
             "check": "flex_consistent_with_milp_schedule",
@@ -916,6 +1054,11 @@
             "detail": ""
           },
           {
+            "check": "numbers_in_prose_traceable_to_packet",
+            "passed": true,
+            "detail": ""
+          },
+          {
             "check": "risk_level_in_[0,3]",
             "passed": true,
             "detail": ""
@@ -926,7 +1069,7 @@
     },
     "german_brueckentag": {
       "mode": "live_gemini",
-      "generated_utc": "2026-12-18T11:05:33Z",
+      "generated_utc": "2026-12-18T16:36:53Z",
       "models": {
         "decision": "gemini-decision-1",
         "reasoning": "gemini-4-hydrogen",
@@ -937,8 +1080,8 @@
       },
       "reasoning_model_used": "gemini-3.5-flash-lite",
       "failover_notes": [
-        "gemini-4-hydrogen HTTP 429 (quota or rate limit), switched to gemini-3.5-flash-lite",
-        "gemini-4-hydrogen HTTP 429 earlier in this run, switched to gemini-3.5-flash-lite"
+        "gemini-4-hydrogen timed out, switched to gemini-3.5-flash-lite",
+        "gemini-4-hydrogen timed out, switched to gemini-3.5-flash-lite"
       ],
       "packet": {
         "delivery_date": "2025-05-02",
@@ -1069,27 +1212,53 @@
             20,
             21
           ],
-          "expected_gain_eur": 49324
+          "expected_gain_eur": 49324,
+          "hourly_net_mw": [
+            -100.0,
+            0.0,
+            26.3,
+            100.0,
+            100.0,
+            0.0,
+            -100.0,
+            -100.0,
+            -100.0,
+            0.0,
+            0.0,
+            17.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            0.0,
+            0.0,
+            0.0,
+            -100.0,
+            -100.0,
+            -100.0,
+            17.6,
+            100.0
+          ]
         }
       },
-      "packet_hash": "4ba47499be97a6fe39104db6df308edb7a59d31233e17a1a2e1389652ac02f0a",
+      "packet_hash": "284908a1e8f3621705e80d4b16d64d4a78dc55b4e8d37b10ed077d8e627b6ed3",
       "risk_gate": {
         "desk_execution_regime": "opportunistic_flex",
         "desk_execution_probabilities": {
-          "defensive_hedge": 0.15513757888082466,
-          "standard_execution": 0.07989332711244501,
-          "scarcity_protocol": 0.28465457858767873,
-          "opportunistic_flex": 0.48031451541905146
+          "standard_execution": 0.07054082582491553,
+          "scarcity_protocol": 0.2261439100194755,
+          "defensive_hedge": 0.15216038772595714,
+          "opportunistic_flex": 0.5511548764296519
         },
-        "trigger_industrial_load_shift": 0.8739207692852046,
-        "tail_risk_severity": 1.9388036838356977,
+        "trigger_industrial_load_shift": 0.8803559321677886,
+        "tail_risk_severity": 1.8926531877247523,
         "source": "gemini-decision-1 (v1beta decisions)"
       },
       "memo": {
-        "headline": "German Brueckentag Morning Desk Note: Opportunistic Flex Strategy Active",
+        "headline": "Desk Note: German Brueckentag Opportunistic Flex Execution with Solar Negative Pricing and Evening Spikes",
         "market_regime": "solar_cannibalization",
         "risk_level": 2,
-        "executive_summary": "Good morning team. For the delivery date 2025-05-02 under the German Brueckentag scenario, our desk execution regime is Opportunistic Flex. The residual load forecast ranges between a minimum of 9.3 GW and a maximum of 46.34 GW, alongside a solar peak of 41.25 GW and wind mean of 10.86 GW. The 7-day price anchor is EUR 69.27/MWh and SRMC gas is EUR 67.44/MWh. We project an expected gain of EUR 49,324 from our flexible asset. Battery charging is scheduled during hours 02-04h, 11-15h, and 22-23h to absorb cheap solar generation during negative price windows and low midday prices (pivoting on block 10-16 where non-positive price probability reaches 59%). Discharging is scheduled during hours 00h, 06-08h, and 19-21h to capture high evening and morning peak prices, particularly in block 16-21 where price spikes exceed EUR 150/MWh with a 58% probability.",
+        "executive_summary": "Morning desk execution is set to Opportunistic Flex with a tail-risk severity of 1.9 on a 0-3 scale and an industrial load-shift trigger of 88%. The residual load forecast shows a minimum of 9.3 GW and a maximum of 46.34 GW, alongside a solar peak of 41.25 GW and wind mean of 10.86 GW. The battery plan executes across delivery hours: charging runs during hours 02-04h and 11-15h and 22-23h (capturing solar cannibalization with a 59% probability of non-positive prices and a price-p50 of EUR 6.0 in the midday block), while discharging occurs during hours 00h, 06-08h, and 19-21h (responding to evening spikes with a 58% probability of prices exceeding EUR 150 and a price-p90 of EUR 120.77). Expected total gain from the flex dispatch is EUR 49,324.",
         "block_orders": [
           {
             "block": "00-06",
@@ -1098,25 +1267,25 @@
             "recommended_quantile_tau": 0.736,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 21.0,
-            "rationale": "Block 00-06 features a mean hedge tau of 74%, load P90 of 728.8 MW, and price P50 of EUR 71.56/MWh. We discharge during hour 00h and charge in hours 02-04h, resulting in a net flex dispatch of 21.0 MW."
+            "rationale": "Base night hours with moderate pricing and steady load demand."
           },
           {
             "block": "06-10",
-            "action": "BUY_UPPER_QUANTILE",
-            "volume_mw": 980.1,
+            "action": "REDUCE_TO_LOWER_QUANTILE",
+            "volume_mw": 870.3,
             "recommended_quantile_tau": 0.751,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": -75.0,
-            "rationale": "Block 06-10 has a mean hedge tau of 75.1%, load P90 of 980.1 MW, and price P90 of EUR 102.47/MWh. We discharge during hours 06-08h to capture peak morning prices with a net flex dispatch of -75.0 MW."
+            "rationale": "Morning ramp requiring discharge to support higher pricing."
           },
           {
             "block": "10-16",
-            "action": "BUY_BASE",
-            "volume_mw": 927.1,
+            "action": "BUY_UPPER_QUANTILE",
+            "volume_mw": 999.9,
             "recommended_quantile_tau": 0.253,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 69.5,
-            "rationale": "Block 10-16 experiences intense solar cannibalization with a 59% probability of non-positive prices and a P50 price of EUR 6.00/MWh. We charge heavily across hours 11-15h with a net flex dispatch of 69.5 MW and load P50 of 927.1 MW."
+            "rationale": "Solar peak causing negative prices with a 59% probability of non-positive prices."
           },
           {
             "block": "16-21",
@@ -1125,7 +1294,7 @@
             "recommended_quantile_tau": 0.713,
             "limit_price_cap_eur_mwh": 4000.0,
             "flex_dispatch_mw": -40.0,
-            "rationale": "Block 16-21 triggers the Scarcity Protocol with a 58% probability of price spikes exceeding EUR 150/MWh and price P90 at EUR 120.77/MWh. Limit price cap is set to the technical ceiling of EUR 4,000/MWh. We discharge during hours 19-21h with a net flex dispatch of -40.0 MW."
+            "rationale": "Evening peak with a 58% probability of price spikes exceeding EUR 150."
           },
           {
             "block": "21-24",
@@ -1134,27 +1303,36 @@
             "recommended_quantile_tau": 0.789,
             "limit_price_cap_eur_mwh": 500.0,
             "flex_dispatch_mw": 5.9,
-            "rationale": "Block 21-24 has a mean hedge tau of 79%, load P90 of 869.9 MW, and price P50 of EUR 108.96/MWh. We charge during hours 22-23h with a net flex dispatch of 5.9 MW."
+            "rationale": "Late night normalization with high price-p90 of EUR 124.79."
           }
         ],
-        "hedging_instruction": "Execute block orders via EPEX SPOT day-ahead auction ensuring full inelastic load coverage. Apply technical price cap of EUR 4,000/MWh for block 16-21 due to high spike probability, and maintain EUR 500/MWh for remaining blocks. Ensure battery state of charge is strictly balanced between 0 and 400 MWh, returning to start levels by day end.",
+        "hedging_instruction": "Maintain strict adherence to the MILP schedule for flex assets, ensuring state-of-charge bounds between 0 and 400 MWh and full return to start level by end of day. Apply technical ceiling of EUR 4,000 for scarcity blocks.",
         "key_risks": [
-          "Intense midday solar cannibalization leading to negative prices with a 59% probability in block 10-16",
-          "High evening ramp scarcity spike probability of 58% in block 16-21",
-          "Industrial load-shift trigger at 87% confidence impacting consumption profiles"
+          "Solar cannibalization and negative pricing during midday block 10-16",
+          "High probability of price spikes exceeding EUR 150 during evening block 16-21",
+          "Residual load volatility driven by wind and solar forecast errors"
         ],
         "cited_figures": [
-          "EUR 49,324",
-          "9.3 GW",
-          "46.34 GW",
-          "41.25 GW",
-          "10.86 GW",
-          "EUR 69.27/MWh",
-          "EUR 67.44/MWh",
+          "1,000.0",
+          "100.0",
+          "400",
+          "55%",
+          "23%",
+          "15%",
+          "7%",
+          "88%",
+          "1.9",
+          "9.3",
+          "46.34",
+          "41.25",
+          "10.86",
           "59%",
           "58%",
-          "74%",
-          "79%"
+          "EUR 6.0",
+          "EUR 120.77",
+          "EUR 49,324",
+          "EUR 124.79",
+          "EUR 4,000"
         ]
       },
       "guardrail_audit": {
@@ -1183,12 +1361,12 @@
           {
             "check": "flex_state_of_charge_within_capacity",
             "passed": true,
-            "detail": "block SoC path 8..408 MWh vs capacity 400 MWh"
+            "detail": "hourly SoC 0.0..400.0 MWh vs capacity 400 MWh"
           },
           {
             "check": "flex_daily_energy_balance",
             "passed": true,
-            "detail": "end of day 217 MWh vs start 200 MWh"
+            "detail": "end of day 200.0 MWh vs start 200 MWh"
           },
           {
             "check": "flex_consistent_with_milp_schedule",
@@ -1226,15 +1404,18 @@
             "detail": ""
           },
           {
+            "check": "numbers_in_prose_traceable_to_packet",
+            "passed": true,
+            "detail": ""
+          },
+          {
             "check": "risk_level_in_[0,3]",
             "passed": true,
             "detail": ""
           }
         ]
       },
-      "api_errors": [
-        "interactions retry: gemini-4-hydrogen HTTP 429 earlier in this run, switched to gemini-3.5-flash-lite; gemini-3.5-flash-lite HTTP 503 (high demand)"
-      ]
+      "api_errors": []
     }
   }
 }
